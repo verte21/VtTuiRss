@@ -2,83 +2,91 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap};
 use vt_rss_core::domain::ReaderTheme;
 
 use crate::app::{AddFeedField, AppState, ModalState};
+use crate::ui::palette::UiPalette;
 
-pub fn render_modal(frame: &mut Frame, app: &AppState, area: Rect) {
+pub fn render_modal(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rect) {
     match &app.modal {
         ModalState::AddFeed {
             url,
             folder,
             active_field,
         } => {
-            let popup = centered_rect(64, 11, area);
+            let popup = centered_rect(68, 13, area);
             frame.render_widget(Clear, popup);
 
-            let url_style = if *active_field == AddFeedField::Url {
-                Style::default().fg(Color::Yellow)
-            } else {
-                Style::default().fg(Color::Gray)
-            };
-            let folder_style = if *active_field == AddFeedField::Folder {
-                Style::default().fg(Color::Yellow)
-            } else {
-                Style::default().fg(Color::Gray)
-            };
+            let url_active = *active_field == AddFeedField::Url;
+            let folder_active = *active_field == AddFeedField::Folder;
 
             let lines = vec![
                 Line::from(Span::styled(
-                    "Paste an RSS/Atom feed URL or any blog homepage (auto-discovered):",
-                    Style::default().fg(Color::DarkGray),
+                    "Paste an RSS/Atom URL or any blog homepage (auto-discovered):",
+                    Style::default().fg(p.text_muted),
                 )),
                 Line::default(),
                 Line::from(vec![
-                    Span::styled("  URL:    ", url_style.add_modifier(Modifier::BOLD)),
                     Span::styled(
-                        format!("{url}{}", if *active_field == AddFeedField::Url { "▎" } else { "" }),
-                        Style::default().fg(Color::White),
+                        "URL     ",
+                        Style::default()
+                            .fg(if url_active { p.accent } else { p.text_muted })
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(" {url}{} ", if url_active { "▎" } else { "" }),
+                        Style::default()
+                            .fg(p.text)
+                            .bg(if url_active { p.surface_alt } else { p.surface }),
                     ),
                 ]),
                 Line::default(),
                 Line::from(vec![
-                    Span::styled("  Folder: ", folder_style.add_modifier(Modifier::BOLD)),
                     Span::styled(
-                        format!(
-                            "{folder}{}",
-                            if *active_field == AddFeedField::Folder { "▎" } else { "" }
-                        ),
-                        Style::default().fg(Color::White),
+                        "Folder  ",
+                        Style::default()
+                            .fg(if folder_active { p.accent } else { p.text_muted })
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(" {folder}{} ", if folder_active { "▎" } else { "" }),
+                        Style::default()
+                            .fg(p.text)
+                            .bg(if folder_active { p.surface_alt } else { p.surface }),
                     ),
                 ]),
                 Line::default(),
                 Line::from(Span::styled(
-                    "  Tab: switch field   Enter: discover & add   Esc: cancel",
-                    Style::default().fg(Color::DarkGray),
+                    "Tab switch field  ·  Enter discover & add  ·  Esc cancel",
+                    Style::default().fg(p.text_dim),
                 )),
             ];
 
             frame.render_widget(
-                Paragraph::new(lines).block(
-                    Block::default()
-                        .title(" Add Feed ")
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(Color::Cyan)),
-                ),
+                Paragraph::new(lines).block(modal_block(" + Add Feed ", p.accent, p)),
                 popup,
             );
         }
 
         ModalState::LinkJump { input } => {
-            let popup = centered_rect(72, 16, area);
+            let popup = centered_rect(74, 17, area);
             frame.render_widget(Clear, popup);
 
             let mut lines = vec![
                 Line::from(vec![
-                    Span::styled("  Link #: ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-                    Span::styled(format!("{input}▎"), Style::default().fg(Color::White)),
-                    Span::styled("   (Enter: open in Reader Mode, Esc: cancel)", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        "Link #  ",
+                        Style::default().fg(p.warn).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(" {input}▎ "),
+                        Style::default().fg(p.text).bg(p.surface_alt),
+                    ),
+                    Span::styled(
+                        "   Enter open  ·  Esc cancel",
+                        Style::default().fg(p.text_dim),
+                    ),
                 ]),
                 Line::default(),
             ];
@@ -86,85 +94,84 @@ pub fn render_modal(frame: &mut Frame, app: &AppState, area: Rect) {
             if let Some(doc) = &app.active_document {
                 for link in doc.links.iter().take(10) {
                     lines.push(Line::from(vec![
-                        Span::styled(format!("  [{}] ", link.index), Style::default().fg(Color::Yellow)),
-                        Span::raw(link.label.clone()),
-                        Span::styled(format!(" ({})", link.url), Style::default().fg(Color::DarkGray)),
+                        Span::styled(
+                            format!("[{}] ", link.index),
+                            Style::default().fg(p.warn).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(link.label.clone(), Style::default().fg(p.text)),
+                        Span::styled(format!(" ({})", link.url), Style::default().fg(p.text_dim)),
                     ]));
                 }
             }
 
             frame.render_widget(
                 Paragraph::new(lines)
-                    .block(
-                        Block::default()
-                            .title(" Follow Link in Terminal Reader ")
-                            .borders(Borders::ALL)
-                            .border_style(Style::default().fg(Color::Cyan)),
-                    )
+                    .block(modal_block(" Follow Link ", p.accent, p))
                     .wrap(Wrap { trim: true }),
                 popup,
             );
         }
 
         ModalState::Search { query } => {
-            let popup = centered_rect(60, 6, area);
+            let popup = centered_rect(64, 8, area);
             frame.render_widget(Clear, popup);
 
             let lines = vec![
                 Line::from(vec![
-                    Span::styled("  Query: ", Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
-                    Span::styled(format!("{query}▎"), Style::default().fg(Color::White)),
+                    Span::styled(
+                        "⌕ Query  ",
+                        Style::default()
+                            .fg(p.secondary)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(" {query}▎ "),
+                        Style::default().fg(p.text).bg(p.surface_alt),
+                    ),
                 ]),
                 Line::default(),
                 Line::from(Span::styled(
-                    "  Enter: search (empty clears)   Esc: cancel",
-                    Style::default().fg(Color::DarkGray),
+                    "Enter search (empty clears)  ·  Esc cancel",
+                    Style::default().fg(p.text_dim),
                 )),
             ];
 
             frame.render_widget(
-                Paragraph::new(lines).block(
-                    Block::default()
-                        .title(" Full-Text Search (SQLite FTS5) ")
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(Color::Magenta)),
-                ),
+                Paragraph::new(lines).block(modal_block(" Full-Text Search ", p.secondary, p)),
                 popup,
             );
         }
 
         ModalState::ConfirmDelete { feed_title, .. } => {
-            let popup = centered_rect(56, 7, area);
+            let popup = centered_rect(58, 9, area);
             frame.render_widget(Clear, popup);
 
             let lines = vec![
-                Line::from(format!("  Delete feed '{feed_title}' and its cached articles?")),
+                Line::from(Span::styled(
+                    format!("Delete feed \"{feed_title}\" and all its cached articles?"),
+                    Style::default().fg(p.text),
+                )),
                 Line::default(),
                 Line::from(Span::styled(
-                    "  y / Enter: confirm   n / Esc: cancel",
-                    Style::default().fg(Color::Yellow),
+                    "y / Enter confirm  ·  n / Esc cancel",
+                    Style::default().fg(p.warn),
                 )),
             ];
 
             frame.render_widget(
-                Paragraph::new(lines).block(
-                    Block::default()
-                        .title(" Confirm Delete ")
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(Color::Red)),
-                ),
+                Paragraph::new(lines).block(modal_block(" Confirm Delete ", p.danger, p)),
                 popup,
             );
         }
 
         ModalState::ThemePicker { selected_idx } => {
-            let popup = centered_rect(68, 13, area);
+            let popup = centered_rect(72, 15, area);
             frame.render_widget(Clear, popup);
 
             let mut lines = vec![
                 Line::from(Span::styled(
-                    "  Choose Reader Mode theme (j/k + Enter, or press 1-6):",
-                    Style::default().fg(Color::DarkGray),
+                    "Select a theme (j/k + Enter, or press 1-6) — syncs TUI + Reader Mode:",
+                    Style::default().fg(p.text_muted),
                 )),
                 Line::default(),
             ];
@@ -172,83 +179,161 @@ pub fn render_modal(frame: &mut Frame, app: &AppState, area: Rect) {
             for (idx, theme) in ReaderTheme::ALL.iter().enumerate() {
                 let is_selected = idx == *selected_idx;
                 let is_active = *theme == app.reader_theme;
-                let marker = if is_selected { "▸" } else { " " };
+                let marker = if is_selected { "▎" } else { " " };
                 let check = if is_active { " ✓" } else { "" };
                 let swatch = theme_swatch_color(*theme);
-                let row_style = if is_selected {
-                    Style::default()
-                        .bg(Color::Rgb(42, 54, 72))
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD)
+                let bg = if is_selected {
+                    p.selection_bg
                 } else {
-                    Style::default().fg(Color::White)
+                    p.surface
                 };
 
                 lines.push(Line::from(vec![
-                    Span::styled(format!(" {marker} {} ", idx + 1), Style::default().fg(Color::Yellow)),
-                    Span::styled("██ ", Style::default().fg(swatch)),
-                    Span::styled(format!("{:<18}", theme.label()), row_style),
+                    Span::styled(
+                        format!("{marker} {} ", idx + 1),
+                        Style::default().fg(p.warn).bg(bg).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("██ ", Style::default().fg(swatch).bg(bg)),
+                    Span::styled(
+                        format!("{:<18}", theme.label()),
+                        Style::default()
+                            .fg(p.text)
+                            .bg(bg)
+                            .add_modifier(if is_selected {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            }),
+                    ),
                     Span::styled(
                         format!("{}{check}", theme.description()),
-                        Style::default().fg(if is_selected { Color::Cyan } else { Color::DarkGray }),
+                        Style::default()
+                            .fg(if is_selected { p.accent } else { p.text_dim })
+                            .bg(bg),
                     ),
                 ]));
             }
 
             lines.push(Line::default());
             lines.push(Line::from(Span::styled(
-                "  Saved automatically & reloads open Reader tab in-place   Esc: cancel",
-                Style::default().fg(Color::DarkGray),
+                "Persisted automatically & reloads open Reader tab  ·  Esc cancel",
+                Style::default().fg(p.text_dim),
             )));
 
             frame.render_widget(
-                Paragraph::new(lines).block(
-                    Block::default()
-                        .title(" Reader Theme ")
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(Color::Cyan)),
-                ),
+                Paragraph::new(lines).block(modal_block(" ◐ Theme Picker ", p.accent, p)),
+                popup,
+            );
+        }
+
+        ModalState::AgentPicker { selected_idx } => {
+            let height = (app.detected_agents.len() as u16 + 8).clamp(10, 18);
+            let popup = centered_rect(72, height, area);
+            frame.render_widget(Clear, popup);
+
+            let mut lines = vec![
+                Line::from(Span::styled(
+                    "Detected CLI agents on this machine (j/k + Enter, or press 1-9):",
+                    Style::default().fg(p.text_muted),
+                )),
+                Line::default(),
+            ];
+
+            for (idx, agent) in app.detected_agents.iter().enumerate() {
+                let is_selected = idx == *selected_idx;
+                let is_default = app.preferred_agent_id.as_deref() == Some(agent.id);
+                let marker = if is_selected { "▎" } else { " " };
+                let check = if is_default { " ✓" } else { "" };
+                let bg = if is_selected {
+                    p.selection_bg
+                } else {
+                    p.surface
+                };
+
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("{marker} {} ", idx + 1),
+                        Style::default().fg(p.warn).bg(bg).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("✦ ", Style::default().fg(p.secondary).bg(bg)),
+                    Span::styled(
+                        format!("{:<20}", agent.name),
+                        Style::default()
+                            .fg(p.text)
+                            .bg(bg)
+                            .add_modifier(if is_selected {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            }),
+                    ),
+                    Span::styled(
+                        format!("{}{check}", agent.description),
+                        Style::default()
+                            .fg(if is_selected { p.accent } else { p.text_dim })
+                            .bg(bg),
+                    ),
+                ]));
+            }
+
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled(
+                "Attaches article.md in a floating Rex window  ·  'c' reuses default  ·  Esc cancel",
+                Style::default().fg(p.text_dim),
+            )));
+
+            frame.render_widget(
+                Paragraph::new(lines).block(modal_block(" ✦ Attach AI Agent ", p.secondary, p)),
                 popup,
             );
         }
 
         ModalState::Help => {
-            let popup = centered_rect(72, 24, area);
+            let popup = centered_rect(76, 25, area);
             frame.render_widget(Clear, popup);
 
             let lines = vec![
-                help_row("h / l / Tab", "Switch active pane (Feeds | Articles)"),
-                help_row("j / k / Ctrl+d / Ctrl+u", "Move selection or scroll TUI Reader"),
-                help_row("g / G", "Jump to top / bottom"),
-                help_row("Enter", "Reader Mode in side-by-side split (reuses tab)"),
-                help_row("t", "Reader Mode in a new browser tab"),
-                help_row("p", "Reader Mode in a floating Rex popup window"),
-                help_row("w", "Reader Mode in a new Rex window (tab)"),
-                help_row("b / B / P", "Live webpage in split / new tab / floating popup"),
-                help_row("T", "Pick Reader theme (Midnight, Catppuccin, Gruvbox, Sepia...)"),
-                help_row("z", "Toggle built-in Full-Screen TUI Reader Mode"),
-                help_row("f / H / L", "Follow link / Back / Forward inside TUI Reader"),
-                help_row("o", "Open current URL in default OS browser"),
-                help_row("a / d", "Add feed (auto-discovery) / delete selected feed"),
-                help_row("r / R", "Refresh selected feed / refresh all feeds"),
-                help_row("m / A / s", "Toggle read / mark feed read / star article"),
-                help_row("/ / e", "Full-text search (FTS5) / export feeds.toml"),
-                help_row("q / Esc", "Exit modal/TUI Reader or quit"),
+                help_row("h / l / Tab", "Switch active pane (Feeds | Articles)", p),
+                help_row("j / k / Ctrl+d / Ctrl+u", "Move selection or scroll TUI Reader", p),
+                help_row("g / G", "Jump to top / bottom", p),
+                help_row("Enter", "Reader Mode in side-by-side split (reuses tab)", p),
+                help_row("t", "Reader Mode in a new browser tab", p),
+                help_row("p", "Reader Mode in a floating Rex popup window", p),
+                help_row("w", "Reader Mode in a new Rex window (tab)", p),
+                help_row("b / B / P", "Live webpage in split / new tab / floating popup", p),
+                help_row("c / C", "Attach AI agent to article / pick installed agent", p),
+                help_row("T", "Theme Picker (syncs TUI + Reader Mode)", p),
+                help_row("z", "Toggle built-in Full-Screen TUI Reader Mode", p),
+                help_row("f / H / L", "Follow link / Back / Forward in TUI Reader", p),
+                help_row("o", "Open current URL in default OS browser", p),
+                help_row("a / d", "Add feed (auto-discovery) / delete selected feed", p),
+                help_row("r / R", "Refresh selected feed / refresh all feeds", p),
+                help_row("m / A / s", "Toggle read / mark feed read / star article", p),
+                help_row("/ / e", "Full-text search (FTS5) / export feeds.toml", p),
+                help_row("q / Esc", "Exit modal / TUI Reader or quit", p),
             ];
 
             frame.render_widget(
-                Paragraph::new(lines).block(
-                    Block::default()
-                        .title(" VtTuiRss Keybindings ")
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(Color::Cyan)),
-                ),
+                Paragraph::new(lines).block(modal_block(" ◈ Keybindings ", p.accent, p)),
                 popup,
             );
         }
 
         ModalState::None => {}
     }
+}
+
+fn modal_block<'a>(title: &'a str, accent: Color, p: &UiPalette) -> Block<'a> {
+    Block::default()
+        .title(Span::styled(
+            title,
+            Style::default().fg(accent).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(accent))
+        .padding(Padding::new(2, 2, 1, 1))
+        .style(Style::default().bg(p.surface).fg(p.text))
 }
 
 fn theme_swatch_color(theme: ReaderTheme) -> Color {
@@ -262,15 +347,13 @@ fn theme_swatch_color(theme: ReaderTheme) -> Color {
     }
 }
 
-fn help_row(keys: &'static str, desc: &'static str) -> Line<'static> {
+fn help_row(keys: &'static str, desc: &'static str, p: &UiPalette) -> Line<'static> {
     Line::from(vec![
         Span::styled(
-            format!("  {keys:<24}"),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
+            format!("{keys:<24}"),
+            Style::default().fg(p.warn).add_modifier(Modifier::BOLD),
         ),
-        Span::raw(desc),
+        Span::styled(desc, Style::default().fg(p.text)),
     ])
 }
 

@@ -8,6 +8,7 @@ use vt_rss_core::domain::{Feed, ReaderDocument, ReaderTheme};
 use vt_rss_core::reader::{ArticleReader, document_from_fallback_html, render_reader_html};
 use vt_rss_core::storage::FeedRepository;
 
+use crate::agents::{DetectedAgent, launch_agent_popup, write_article_context_markdown};
 use crate::browser::{OpenTarget, TerminalBrowser};
 use crate::reader_server::LocalReaderServer;
 
@@ -39,6 +40,14 @@ pub enum WorkerCommand {
         document: Box<ReaderDocument>,
         theme: ReaderTheme,
     },
+    AttachAgentToArticle {
+        agent: DetectedAgent,
+        url: String,
+        fallback_title: String,
+        fallback_byline: Option<String>,
+        fallback_site: Option<String>,
+        fallback_html: Option<String>,
+    },
 }
 
 #[derive(Debug)]
@@ -67,6 +76,7 @@ pub enum WorkerEvent {
 
 pub fn spawn_worker(
     db_path: PathBuf,
+    data_dir: PathBuf,
     reader_server: Option<LocalReaderServer>,
     mut cmd_rx: UnboundedReceiver<WorkerCommand>,
     event_tx: UnboundedSender<WorkerEvent>,
@@ -78,6 +88,7 @@ pub fn spawn_worker(
         };
         let reader = ArticleReader::new(fetcher.client().clone());
         let terminal_browser = TerminalBrowser::detect();
+        let agent_context_root = data_dir.join("agent-context");
 
         while let Some(command) = cmd_rx.recv().await {
             match command {
@@ -316,6 +327,89 @@ pub fn spawn_worker(
                             Ok(false) => {}
                             Err(err) => {
                                 let _ = tx.send(WorkerEvent::Error(err));
+                            }
+                        }
+                    });
+                }
+
+                WorkerCommand::AttachAgentToArticle {
+                    agent,
+                    url,
+                    fallback_title,
+                    fallback_byline,
+                    fallback_site,
+                    fallback_html,
+                } => {
+                    let reader = reader.clone();
+                    let db_path = db_path.clone();
+                    let context_root = agent_context_root.clone();
+                    let tx = event_tx.clone();
+                    tokio::spawn(async move {
+                        let cached_doc = {
+                            let cache_db = db_path.clone();
+                            let cache_url = url.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let repo = FeedRepository::open(&cache_db)?;
+                                repo.load_reader_cache(&cache_url)
+                            })
+                            .await
+                            .ok()
+                            .and_then(|res| res.ok())
+                            .flatten()
+                        };
+
+                        let document = match cached_doc {
+                            Some(doc) => doc,
+                            None => match reader.fetch_article(&url).await {
+                                Ok(doc) => {
+                                    let to_cache = doc.clone();
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        if let Ok(repo) = FeedRepository::open(&db_path) {
+                                            let _ = repo.save_reader_cache(&to_cache);
+                                        }
+                                    })
+                                    .await;
+                                    doc
+                                }
+                                Err(_) => document_from_fallback_html(
+                                    &url,
+                                    &fallback_title,
+                                    fallback_byline,
+                                    fallback_site,
+                                    fallback_html.as_deref().unwrap_or(""),
+                                ),
+                            },
+                        };
+
+                        let doc_for_md = document.clone();
+                        let written = tokio::task::spawn_blocking(move || {
+                            write_article_context_markdown(&context_root, &doc_for_md)
+                        })
+                        .await;
+
+                        match written {
+                            Ok(Ok((article_dir, _))) => {
+                                match launch_agent_popup(&agent, &document, &article_dir).await {
+                                    Ok(()) => {
+                                        let _ = tx.send(WorkerEvent::BrowserOpened {
+                                            label: format!(
+                                                "Attached {} → {}",
+                                                agent.name, document.title
+                                            ),
+                                        });
+                                    }
+                                    Err(err) => {
+                                        let _ = tx.send(WorkerEvent::Error(err));
+                                    }
+                                }
+                            }
+                            Ok(Err(err)) => {
+                                let _ = tx.send(WorkerEvent::Error(format!(
+                                    "Failed writing article context: {err}"
+                                )));
+                            }
+                            Err(err) => {
+                                let _ = tx.send(WorkerEvent::Error(err.to_string()));
                             }
                         }
                     });

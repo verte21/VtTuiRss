@@ -10,6 +10,7 @@ use vt_rss_core::history::NavigationHistory;
 use vt_rss_core::reader::document_from_fallback_html;
 use vt_rss_core::storage::FeedRepository;
 
+use crate::agents::DetectedAgent;
 use crate::browser::OpenTarget;
 use crate::worker::{WorkerCommand, WorkerEvent};
 
@@ -55,6 +56,9 @@ pub enum ModalState {
     ThemePicker {
         selected_idx: usize,
     },
+    AgentPicker {
+        selected_idx: usize,
+    },
     Help,
 }
 
@@ -73,6 +77,8 @@ pub struct AppState {
     pub history: NavigationHistory,
     pub has_terminal_browser: bool,
     pub reader_theme: ReaderTheme,
+    pub detected_agents: Vec<DetectedAgent>,
+    pub preferred_agent_id: Option<String>,
     pub latest_reader_request_id: u64,
     pub needs_terminal_clear: bool,
     pub modal: ModalState,
@@ -86,12 +92,17 @@ impl AppState {
         repo: FeedRepository,
         data_dir: PathBuf,
         has_terminal_browser: bool,
+        detected_agents: Vec<DetectedAgent>,
     ) -> CoreResult<Self> {
         let reader_theme = repo
             .get_setting("reader_theme")?
             .as_deref()
             .map(ReaderTheme::from_id)
             .unwrap_or_default();
+
+        let preferred_agent_id = repo
+            .get_setting("preferred_agent")?
+            .filter(|id| detected_agents.iter().any(|a| a.id == id));
 
         let mut app = Self {
             repo,
@@ -108,14 +119,12 @@ impl AppState {
             history: NavigationHistory::new(),
             has_terminal_browser,
             reader_theme,
+            detected_agents,
+            preferred_agent_id,
             latest_reader_request_id: 0,
             needs_terminal_clear: false,
             modal: ModalState::None,
-            status_message: if has_terminal_browser {
-                "Ready — Enter: split, t: new tab, p: popup, T: theme".to_string()
-            } else {
-                "Press 'a' to add a feed, '?' for help".to_string()
-            },
+            status_message: "Ready".to_string(),
             is_loading: false,
             should_quit: false,
         };
@@ -230,6 +239,45 @@ impl AppState {
             blocks: vec![ReaderBlock::Paragraph(vec![InlineSpan::Plain(summary_text)])],
             links: Vec::new(),
             fetched_at: Utc::now(),
+        });
+    }
+
+    pub fn active_agent(&self) -> Option<&DetectedAgent> {
+        if let Some(pref) = &self.preferred_agent_id
+            && let Some(agent) = self.detected_agents.iter().find(|a| a.id == pref)
+        {
+            return Some(agent);
+        }
+        self.detected_agents.first()
+    }
+
+    pub fn attach_agent_to_selected_article(
+        &mut self,
+        agent: DetectedAgent,
+        cmd_tx: &UnboundedSender<WorkerCommand>,
+    ) {
+        self.preferred_agent_id = Some(agent.id.to_string());
+        let _ = self.repo.set_setting("preferred_agent", agent.id);
+
+        let Some(article) = self.selected_article().cloned() else {
+            self.status_message = format!("Default agent set to {}", agent.name);
+            return;
+        };
+
+        self.is_loading = true;
+        self.status_message = format!("Launching {} for '{}'...", agent.name, article.title);
+
+        let fallback_html = article
+            .content_html
+            .or_else(|| article.summary.map(|s| format!("<p>{s}</p>")));
+
+        let _ = cmd_tx.send(WorkerCommand::AttachAgentToArticle {
+            agent,
+            url: article.url,
+            fallback_title: article.title,
+            fallback_byline: article.author,
+            fallback_site: Some(article.feed_title),
+            fallback_html,
         });
     }
 

@@ -1,70 +1,105 @@
 use chrono::{DateTime, Utc};
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState};
+use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, ListState, Padding};
 
 use crate::app::{AppState, Pane};
+use crate::ui::palette::UiPalette;
+use crate::ui::truncate_with_ellipsis;
 
-pub fn render(frame: &mut Frame, app: &AppState, area: Rect) {
+pub fn render(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rect) {
     let is_focused = app.active_pane == Pane::Articles;
-    let border_style = if is_focused {
-        Style::default().fg(Color::Cyan)
+    let border_color = if is_focused {
+        p.border_focused
     } else {
-        Style::default().fg(Color::DarkGray)
+        p.border
     };
+    let title_color = if is_focused { p.accent } else { p.text_muted };
+    let inner_width = area.width.saturating_sub(6) as usize;
 
     let items: Vec<ListItem> = app
         .articles
         .iter()
-        .map(|article| {
+        .enumerate()
+        .map(|(idx, article)| {
+            let is_selected = idx == app.selected_article_idx;
             let unread_dot = if article.is_read {
-                Span::raw("  ")
+                Span::styled("  ", Style::default())
             } else {
-                Span::styled("● ", Style::default().fg(Color::Cyan))
+                Span::styled("● ", Style::default().fg(p.accent))
             };
             let star = if article.is_starred {
-                Span::styled("★ ", Style::default().fg(Color::Yellow))
+                Span::styled("★ ", Style::default().fg(p.warn))
             } else {
                 Span::raw("")
             };
-            let title_style = if article.is_read {
-                Style::default().fg(Color::Gray)
+
+            let title_style = if article.is_read && !is_selected {
+                Style::default().fg(p.text_muted)
             } else {
                 Style::default()
-                    .fg(Color::White)
+                    .fg(p.text)
                     .add_modifier(Modifier::BOLD)
             };
+
             let age = article
                 .published_at
                 .map(format_relative_age)
                 .unwrap_or_else(|| "   ".to_string());
+
+            let prefix_len = 2 + if article.is_starred { 2 } else { 0 };
+            let max_title = inner_width
+                .saturating_sub(prefix_len + age.len() + 2)
+                .max(12);
+            let display_title = truncate_with_ellipsis(&article.title, max_title);
+            let pad = inner_width
+                .saturating_sub(prefix_len + display_title.chars().count() + age.len())
+                .max(1);
+
             let host = extract_host(&article.url);
             let meta = match host {
-                Some(domain) => format!("{age} · {} · {domain}", article.feed_title),
-                None => format!("{age} · {}", article.feed_title),
+                Some(domain) => format!("  {}  ·  {domain}", article.feed_title),
+                None => format!("  {}", article.feed_title),
             };
+            let display_meta = truncate_with_ellipsis(&meta, inner_width);
 
             ListItem::new(vec![
-                Line::from(vec![unread_dot, star, Span::styled(&article.title, title_style)]),
                 Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled(meta, Style::default().fg(Color::DarkGray)),
+                    unread_dot,
+                    star,
+                    Span::styled(display_title, title_style),
+                    Span::raw(" ".repeat(pad)),
+                    Span::styled(age, Style::default().fg(p.text_dim)),
                 ]),
+                Line::from(Span::styled(display_meta, Style::default().fg(p.text_dim))),
+                Line::default(),
             ])
         })
         .collect();
 
-    let title = format!(" Articles ({}) ", app.articles.len());
+    let header = match &app.active_search {
+        Some(q) => format!(" Search \"{q}\" · {} ", app.articles.len()),
+        None => format!(" Articles · {} ", app.articles.len()),
+    };
+
     let list = List::new(items)
         .block(
             Block::default()
-                .title(title)
+                .title(Span::styled(
+                    header,
+                    Style::default()
+                        .fg(title_color)
+                        .add_modifier(Modifier::BOLD),
+                ))
                 .borders(Borders::ALL)
-                .border_style(border_style),
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(border_color))
+                .padding(Padding::new(1, 1, 1, 0))
+                .style(Style::default().bg(p.bg)),
         )
-        .highlight_style(Style::default().bg(Color::Rgb(42, 54, 72)))
+        .highlight_style(Style::default().bg(p.selection_bg))
         .highlight_symbol("▎");
 
     let mut state = ListState::default();

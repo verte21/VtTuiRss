@@ -68,6 +68,33 @@ pub fn handle_key_event(
                 .unwrap_or(0);
             app.modal = ModalState::ThemePicker { selected_idx };
         }
+        KeyCode::Char('c') => {
+            if app.detected_agents.is_empty() {
+                app.status_message =
+                    "No CLI agents detected (install agy, opencode, claude, codex, or gemini)"
+                        .to_string();
+            } else if app.preferred_agent_id.is_some() || app.detected_agents.len() == 1 {
+                if let Some(agent) = app.active_agent().cloned() {
+                    app.attach_agent_to_selected_article(agent, cmd_tx);
+                }
+            } else {
+                app.modal = ModalState::AgentPicker { selected_idx: 0 };
+            }
+        }
+        KeyCode::Char('C') => {
+            if app.detected_agents.is_empty() {
+                app.status_message =
+                    "No CLI agents detected (install agy, opencode, claude, codex, or gemini)"
+                        .to_string();
+            } else {
+                let selected_idx = app
+                    .preferred_agent_id
+                    .as_deref()
+                    .and_then(|id| app.detected_agents.iter().position(|a| a.id == id))
+                    .unwrap_or(0);
+                app.modal = ModalState::AgentPicker { selected_idx };
+            }
+        }
         KeyCode::Char('z') => {
             if app.reader_fullscreen {
                 app.reader_fullscreen = false;
@@ -518,6 +545,35 @@ fn handle_modal_key(
                 if let Some(&theme) = ReaderTheme::ALL.get(idx) {
                     app.modal = ModalState::None;
                     app.set_reader_theme(theme, cmd_tx);
+                }
+            }
+            _ => {}
+        },
+        ModalState::AgentPicker { mut selected_idx } => match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                app.modal = ModalState::None;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if !app.detected_agents.is_empty() {
+                    selected_idx = (selected_idx + 1).min(app.detected_agents.len() - 1);
+                    app.modal = ModalState::AgentPicker { selected_idx };
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                selected_idx = selected_idx.saturating_sub(1);
+                app.modal = ModalState::AgentPicker { selected_idx };
+            }
+            KeyCode::Enter => {
+                if let Some(agent) = app.detected_agents.get(selected_idx).cloned() {
+                    app.modal = ModalState::None;
+                    app.attach_agent_to_selected_article(agent, cmd_tx);
+                }
+            }
+            KeyCode::Char(ch @ '1'..='9') => {
+                let idx = (ch as usize) - ('1' as usize);
+                if let Some(agent) = app.detected_agents.get(idx).cloned() {
+                    app.modal = ModalState::None;
+                    app.attach_agent_to_selected_article(agent, cmd_tx);
                 }
             }
             _ => {}

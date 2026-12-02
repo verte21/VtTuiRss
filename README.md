@@ -30,7 +30,8 @@ cargo run --release -p vt-rss-tui -- export subscriptions.opml --format opml
 | `p` | Reader Mode in a **floating Rex popup window** |
 | `w` | Reader Mode in a **new Rex window (tab)** |
 | `b` / `B` / `P` | Live webpage in split / new browser tab / floating Rex popup |
-| `T` | **Theme Picker** (`Midnight`, `Catppuccin Mocha`, `Gruvbox Dark`, `Tokyo Night`, `Sepia Paper`, `Clean Light`) |
+| `c` / `C` | **Ask AI Agent** — attaches full article Markdown in a floating Rex window (auto-detects `agy`, `opencode`, `opencode2`, `claude`, `codex`, `gemini`, `aider`) / open Agent Picker |
+| `T` | **Theme Picker** (`Midnight`, `Catppuccin Mocha`, `Gruvbox Dark`, `Tokyo Night`, `Sepia Paper`, `Clean Light` — syncs TUI + Reader Mode) |
 | `z` | Toggle built-in Full-Screen TUI Reader Mode (~88-col centered) |
 | `f` | Follow numbered link `[1]`, `[2]` inside Reader Mode |
 | `H` / `L` / `Backspace` | Browser Back / Forward across followed links |

@@ -1,64 +1,99 @@
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState};
+use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, ListState, Padding};
 
 use crate::app::{AppState, FeedSidebarItem, Pane};
+use crate::ui::palette::UiPalette;
+use crate::ui::truncate_with_ellipsis;
 
-pub fn render(frame: &mut Frame, app: &AppState, area: Rect) {
+pub fn render(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rect) {
     let is_focused = app.active_pane == Pane::Feeds;
-    let border_style = if is_focused {
-        Style::default().fg(Color::Cyan)
+    let border_color = if is_focused {
+        p.border_focused
     } else {
-        Style::default().fg(Color::DarkGray)
+        p.border
     };
+    let title_color = if is_focused { p.accent } else { p.text_muted };
+
+    let inner_width = area.width.saturating_sub(6) as usize;
 
     let items: Vec<ListItem> = app
         .sidebar_items
         .iter()
-        .map(|entry| match entry {
-            FeedSidebarItem::All { unread } => ListItem::new(Line::from(vec![
-                Span::styled(" All Articles", Style::default().add_modifier(Modifier::BOLD)),
-                unread_badge(*unread),
-            ])),
-            FeedSidebarItem::Unread { unread } => ListItem::new(Line::from(vec![
-                Span::styled(" Unread", Style::default().fg(Color::LightCyan)),
-                unread_badge(*unread),
-            ])),
-            FeedSidebarItem::Starred { count } => ListItem::new(Line::from(vec![
-                Span::styled(" ★ Starred", Style::default().fg(Color::Yellow)),
-                if *count > 0 {
-                    Span::styled(format!(" ({count})"), Style::default().fg(Color::DarkGray))
-                } else {
-                    Span::raw("")
-                },
-            ])),
-            FeedSidebarItem::Feed(feed) => ListItem::new(Line::from(vec![
-                Span::styled(
-                    format!(" [{}] ", feed.folder),
-                    Style::default().fg(Color::DarkGray),
+        .enumerate()
+        .map(|(idx, entry)| {
+            let is_selected = idx == app.selected_sidebar_idx;
+            match entry {
+                FeedSidebarItem::All { unread } => format_sidebar_row(
+                    "◉",
+                    p.accent,
+                    "All Articles",
+                    *unread,
+                    inner_width,
+                    is_selected,
+                    p,
                 ),
-                Span::raw(&feed.title),
-                unread_badge(feed.unread_count),
-            ])),
+                FeedSidebarItem::Unread { unread } => format_sidebar_row(
+                    "◎",
+                    p.success,
+                    "Unread",
+                    *unread,
+                    inner_width,
+                    is_selected,
+                    p,
+                ),
+                FeedSidebarItem::Starred { count } => format_sidebar_row(
+                    "★",
+                    p.warn,
+                    "Starred",
+                    *count,
+                    inner_width,
+                    is_selected,
+                    p,
+                ),
+                FeedSidebarItem::Feed(feed) => format_sidebar_row(
+                    "▸",
+                    p.text_dim,
+                    &feed.title,
+                    feed.unread_count,
+                    inner_width,
+                    is_selected,
+                    p,
+                ),
+            }
         })
         .collect();
+
+    let feed_count = app
+        .sidebar_items
+        .iter()
+        .filter(|i| matches!(i, FeedSidebarItem::Feed(_)))
+        .count();
 
     let list = List::new(items)
         .block(
             Block::default()
-                .title(" Feeds ")
+                .title(Span::styled(
+                    format!(" Feeds · {feed_count} "),
+                    Style::default()
+                        .fg(title_color)
+                        .add_modifier(Modifier::BOLD),
+                ))
                 .borders(Borders::ALL)
-                .border_style(border_style),
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(border_color))
+                .padding(Padding::new(1, 1, 1, 0))
+                .style(Style::default().bg(p.bg)),
         )
         .highlight_style(
             Style::default()
-                .bg(Color::Rgb(42, 54, 72))
-                .fg(Color::White)
+                .bg(p.selection_bg)
+                .fg(p.text)
                 .add_modifier(Modifier::BOLD),
         )
-        .highlight_symbol("▸");
+        .highlight_symbol("▎");
 
     let mut state = ListState::default();
     if !app.sidebar_items.is_empty() {
@@ -68,15 +103,47 @@ pub fn render(frame: &mut Frame, app: &AppState, area: Rect) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
-fn unread_badge(count: usize) -> Span<'static> {
-    if count > 0 {
-        Span::styled(
-            format!(" ({count})"),
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )
+fn format_sidebar_row(
+    icon: &str,
+    icon_color: ratatui::style::Color,
+    label: &str,
+    count: usize,
+    width: usize,
+    is_selected: bool,
+    p: &UiPalette,
+) -> ListItem<'static> {
+    let count_str = if count > 0 {
+        format!("{count}")
     } else {
-        Span::raw("")
+        String::new()
+    };
+
+    let reserved = 3 + count_str.len() + if count > 0 { 2 } else { 0 };
+    let max_label = width.saturating_sub(reserved).max(6);
+    let trimmed_label = truncate_with_ellipsis(label, max_label);
+    let label_len = trimmed_label.chars().count();
+    let pad = width
+        .saturating_sub(2 + label_len + count_str.len() + if count > 0 { 1 } else { 0 })
+        .max(1);
+
+    let mut spans = vec![
+        Span::styled(format!("{icon} "), Style::default().fg(icon_color)),
+        Span::styled(
+            trimmed_label,
+            Style::default().fg(if is_selected { p.text } else { p.text_muted }),
+        ),
+        Span::raw(" ".repeat(pad)),
+    ];
+
+    if count > 0 {
+        spans.push(Span::styled(
+            format!(" {count_str} "),
+            Style::default()
+                .fg(if is_selected { p.accent_fg } else { p.accent })
+                .bg(if is_selected { p.accent } else { p.surface_alt })
+                .add_modifier(Modifier::BOLD),
+        ));
     }
+
+    ListItem::new(Line::from(spans))
 }

@@ -1,3 +1,4 @@
+mod agents;
 mod app;
 mod browser;
 mod keymap;
@@ -76,6 +77,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let has_terminal_browser = browser::TerminalBrowser::detect().is_some();
+    let detected_agents = agents::detect_installed_agents();
     let reader_server = if has_terminal_browser {
         LocalReaderServer::start().await.ok()
     } else {
@@ -83,11 +85,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let repo = FeedRepository::open(&db_path)?;
-    let mut app = AppState::new(repo, data_dir, has_terminal_browser)?;
+    let mut app = AppState::new(repo, data_dir.clone(), has_terminal_browser, detected_agents)?;
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
-    spawn_worker(db_path, reader_server, cmd_rx, event_tx);
+    spawn_worker(db_path, data_dir, reader_server, cmd_rx, event_tx);
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
