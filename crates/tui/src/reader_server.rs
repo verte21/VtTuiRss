@@ -5,40 +5,73 @@ use std::sync::{Arc, RwLock};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::mpsc::UnboundedSender;
+use vt_rss_core::domain::{ReaderDocument, ReaderTheme};
+use vt_rss_core::reader::render_reader_html_with_actions;
+
+struct PublishedPage {
+    html: String,
+    document: ReaderDocument,
+}
 
 #[derive(Clone)]
 pub struct LocalReaderServer {
     port: u16,
-    pages: Arc<RwLock<HashMap<String, String>>>,
+    pages: Arc<RwLock<HashMap<String, PublishedPage>>>,
 }
 
 impl LocalReaderServer {
-    pub async fn start() -> std::io::Result<Self> {
+    pub async fn start(ask_tx: UnboundedSender<ReaderDocument>) -> std::io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
-        let pages: Arc<RwLock<HashMap<String, String>>> = Arc::new(RwLock::new(HashMap::new()));
+        let pages: Arc<RwLock<HashMap<String, PublishedPage>>> =
+            Arc::new(RwLock::new(HashMap::new()));
         let pages_task = Arc::clone(&pages);
 
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let pages = Arc::clone(&pages_task);
+                let ask_tx = ask_tx.clone();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     let Ok(n) = stream.read(&mut buf).await else {
                         return;
                     };
                     let request = String::from_utf8_lossy(&buf[..n]);
-                    let path = request
-                        .lines()
-                        .next()
-                        .and_then(|line| line.split_whitespace().nth(1))
-                        .unwrap_or("/");
+                    let mut parts = request.lines().next().unwrap_or("").split_whitespace();
+                    let method = parts.next().unwrap_or("GET");
+                    let path = parts.next().unwrap_or("/");
+
+                    if method == "POST"
+                        && let Some(key) = path.strip_prefix("/ask/")
+                    {
+                        let doc = pages
+                            .read()
+                            .ok()
+                            .and_then(|map| map.get(key).map(|entry| entry.document.clone()));
+
+                        let (status, body) = match doc {
+                            Some(document) => {
+                                let _ = ask_tx.send(document);
+                                ("200 OK", r#"{"ok":true}"#)
+                            }
+                            None => ("404 Not Found", r#"{"ok":false}"#),
+                        };
+
+                        let response = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                        return;
+                    }
 
                     let key = path.trim_start_matches("/r/");
                     let html = pages
                         .read()
                         .ok()
-                        .and_then(|map| map.get(key).cloned());
+                        .and_then(|map| map.get(key).map(|entry| entry.html.clone()));
 
                     let (status, body) = match html {
                         Some(content) => ("200 OK", content),
@@ -62,13 +95,27 @@ impl LocalReaderServer {
         Ok(Self { port, pages })
     }
 
-    pub fn publish_html(&self, article_url: &str, html: String) -> String {
+    pub fn publish_document(
+        &self,
+        doc: &ReaderDocument,
+        theme: ReaderTheme,
+        agent_label: Option<&str>,
+    ) -> String {
         let mut hasher = DefaultHasher::new();
-        article_url.hash(&mut hasher);
+        doc.url.hash(&mut hasher);
         let key = format!("{:016x}", hasher.finish());
 
+        let ask_endpoint = agent_label.map(|_| format!("/ask/{key}"));
+        let html = render_reader_html_with_actions(doc, theme, ask_endpoint.as_deref(), agent_label);
+
         if let Ok(mut guard) = self.pages.write() {
-            guard.insert(key.clone(), html);
+            guard.insert(
+                key.clone(),
+                PublishedPage {
+                    html,
+                    document: doc.clone(),
+                },
+            );
         }
 
         format!("http://127.0.0.1:{}/r/{key}", self.port)

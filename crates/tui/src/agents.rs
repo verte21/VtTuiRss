@@ -115,7 +115,7 @@ pub async fn launch_agent_popup(
         .map_err(|_| "REX_SESSION not set — floating agent window requires Rex".to_string())?;
 
     let prompt = format!(
-        "Read ./article.md in this workspace (Title: \"{}\", URL: {}). Give a concise 3-bullet summary, then wait for my questions.",
+        "Load ./article.md in this workspace (Title: \"{}\", URL: {}) into context and confirm in one short line that you are ready for my questions.",
         doc.title.replace('"', "'"),
         doc.url
     );

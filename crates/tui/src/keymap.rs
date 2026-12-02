@@ -69,17 +69,7 @@ pub fn handle_key_event(
             app.modal = ModalState::ThemePicker { selected_idx };
         }
         KeyCode::Char('c') => {
-            if app.detected_agents.is_empty() {
-                app.status_message =
-                    "No CLI agents detected (install agy, opencode, claude, codex, or gemini)"
-                        .to_string();
-            } else if app.preferred_agent_id.is_some() || app.detected_agents.len() == 1 {
-                if let Some(agent) = app.active_agent().cloned() {
-                    app.attach_agent_to_selected_article(agent, cmd_tx);
-                }
-            } else {
-                app.modal = ModalState::AgentPicker { selected_idx: 0 };
-            }
+            app.attach_agent_to_opened_page(cmd_tx);
         }
         KeyCode::Char('C') => {
             if app.detected_agents.is_empty() {
@@ -566,14 +556,14 @@ fn handle_modal_key(
             KeyCode::Enter => {
                 if let Some(agent) = app.detected_agents.get(selected_idx).cloned() {
                     app.modal = ModalState::None;
-                    app.attach_agent_to_selected_article(agent, cmd_tx);
+                    app.set_preferred_agent(agent, cmd_tx);
                 }
             }
             KeyCode::Char(ch @ '1'..='9') => {
                 let idx = (ch as usize) - ('1' as usize);
                 if let Some(agent) = app.detected_agents.get(idx).cloned() {
                     app.modal = ModalState::None;
-                    app.attach_agent_to_selected_article(agent, cmd_tx);
+                    app.set_preferred_agent(agent, cmd_tx);
                 }
             }
             _ => {}

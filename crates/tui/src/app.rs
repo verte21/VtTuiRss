@@ -72,6 +72,7 @@ pub struct AppState {
     pub selected_article_idx: usize,
     pub active_search: Option<String>,
     pub active_document: Option<ReaderDocument>,
+    pub opened_article: Option<Article>,
     pub reader_scroll: u16,
     pub reader_fullscreen: bool,
     pub history: NavigationHistory,
@@ -114,6 +115,7 @@ impl AppState {
             selected_article_idx: 0,
             active_search: None,
             active_document: None,
+            opened_article: None,
             reader_scroll: 0,
             reader_fullscreen: false,
             history: NavigationHistory::new(),
@@ -236,6 +238,7 @@ impl AppState {
             byline: article.author,
             site_name: Some(article.feed_title),
             clean_html: None,
+            requires_live_browser: false,
             blocks: vec![ReaderBlock::Paragraph(vec![InlineSpan::Plain(summary_text)])],
             links: Vec::new(),
             fetched_at: Utc::now(),
@@ -251,21 +254,60 @@ impl AppState {
         self.detected_agents.first()
     }
 
-    pub fn attach_agent_to_selected_article(
+    pub fn set_preferred_agent(
         &mut self,
         agent: DetectedAgent,
         cmd_tx: &UnboundedSender<WorkerCommand>,
     ) {
         self.preferred_agent_id = Some(agent.id.to_string());
         let _ = self.repo.set_setting("preferred_agent", agent.id);
+        self.status_message = format!("Default agent set to {}", agent.name);
+        let _ = cmd_tx.send(WorkerCommand::SetActiveAgent(agent));
 
-        let Some(article) = self.selected_article().cloned() else {
-            self.status_message = format!("Default agent set to {}", agent.name);
+        if self.has_terminal_browser
+            && let Some(doc) = self.active_document.clone()
+            && doc.clean_html.is_some()
+        {
+            let _ = cmd_tx.send(WorkerCommand::ApplyThemeToActiveDocument {
+                document: Box::new(doc),
+                theme: self.reader_theme,
+            });
+        }
+    }
+
+    pub fn attach_agent_to_opened_page(&mut self, cmd_tx: &UnboundedSender<WorkerCommand>) {
+        let Some(agent) = self.active_agent().cloned() else {
+            self.status_message =
+                "No CLI agents detected (install agy, opencode, claude, codex, or gemini)"
+                    .to_string();
+            return;
+        };
+
+        if let Some(doc) = self.active_document.clone()
+            && (self.reader_fullscreen
+                || self
+                    .opened_article
+                    .as_ref()
+                    .is_some_and(|a| a.url == doc.url))
+            && doc.clean_html.is_some()
+        {
+            self.is_loading = true;
+            self.status_message = format!("Launching {} for '{}'…", agent.name, doc.title);
+            let _ = cmd_tx.send(WorkerCommand::AttachAgentToDocument {
+                agent,
+                document: Box::new(doc),
+            });
+            return;
+        }
+
+        let Some(article) = self.opened_article.clone() else {
+            self.status_message =
+                "Open an article first (Enter/b/z), then press 'c' to attach AI".to_string();
             return;
         };
 
         self.is_loading = true;
-        self.status_message = format!("Launching {} for '{}'...", agent.name, article.title);
+        self.status_message = format!("Launching {} for '{}'…", agent.name, article.title);
 
         let fallback_html = article
             .content_html
@@ -310,6 +352,8 @@ impl AppState {
         let Some(article) = self.selected_article().cloned() else {
             return;
         };
+
+        self.opened_article = Some(article.clone());
 
         if !article.is_read {
             let _ = self.repo.set_article_read(article.id, true);
@@ -358,6 +402,8 @@ impl AppState {
         let Some(article) = self.selected_article().cloned() else {
             return;
         };
+
+        self.opened_article = Some(article.clone());
 
         if !article.is_read {
             let _ = self.repo.set_article_read(article.id, true);

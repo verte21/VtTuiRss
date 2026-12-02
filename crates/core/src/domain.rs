@@ -183,6 +183,8 @@ pub struct ReaderDocument {
     pub site_name: Option<String>,
     #[serde(default)]
     pub clean_html: Option<String>,
+    #[serde(default)]
+    pub requires_live_browser: bool,
     pub blocks: Vec<ReaderBlock>,
     pub links: Vec<LinkRef>,
     pub fetched_at: DateTime<Utc>,

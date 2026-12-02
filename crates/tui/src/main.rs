@@ -78,18 +78,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let has_terminal_browser = browser::TerminalBrowser::detect().is_some();
     let detected_agents = agents::detect_installed_agents();
+    let (ask_tx, ask_rx) = mpsc::unbounded_channel();
     let reader_server = if has_terminal_browser {
-        LocalReaderServer::start().await.ok()
+        LocalReaderServer::start(ask_tx).await.ok()
     } else {
         None
     };
 
     let repo = FeedRepository::open(&db_path)?;
     let mut app = AppState::new(repo, data_dir.clone(), has_terminal_browser, detected_agents)?;
+    let initial_agent = app.active_agent().cloned();
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
-    spawn_worker(db_path, data_dir, reader_server, cmd_rx, event_tx);
+    spawn_worker(
+        db_path,
+        data_dir,
+        reader_server,
+        initial_agent,
+        cmd_rx,
+        ask_rx,
+        event_tx,
+    );
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();

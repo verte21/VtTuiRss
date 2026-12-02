@@ -43,11 +43,12 @@ impl ArticleReader {
 }
 
 pub fn extract_reader_document(page_url: &str, html: &str) -> CoreResult<ReaderDocument> {
+    let prepared_html = promote_lazy_images(html);
     let config = ReadabilityConfig {
         keep_classes: true,
         ..Default::default()
     };
-    let mut readability = Readability::new(html, Some(page_url), Some(config))
+    let mut readability = Readability::new(prepared_html.as_str(), Some(page_url), Some(config))
         .map_err(|err| CoreError::ReaderExtraction(err.to_string()))?;
 
     let article = readability
@@ -58,7 +59,7 @@ pub fn extract_reader_document(page_url: &str, html: &str) -> CoreResult<ReaderD
     let base_url = Url::parse(page_url).ok();
     let (blocks, links) = html_to_blocks(&clean_html, base_url.as_ref());
 
-    Ok(ReaderDocument {
+    let mut doc = ReaderDocument {
         url: page_url.to_string(),
         title: if article.title.trim().is_empty() {
             page_url.to_string()
@@ -68,10 +69,14 @@ pub fn extract_reader_document(page_url: &str, html: &str) -> CoreResult<ReaderD
         byline: article.byline.filter(|b| !b.trim().is_empty()),
         site_name: article.site_name.filter(|s| !s.trim().is_empty()),
         clean_html: Some(clean_html),
+        requires_live_browser: false,
         blocks,
         links,
         fetched_at: Utc::now(),
-    })
+    };
+
+    doc.requires_live_browser = detect_requires_live_browser(html, &doc);
+    Ok(doc)
 }
 
 pub fn document_from_fallback_html(
@@ -90,10 +95,53 @@ pub fn document_from_fallback_html(
         byline,
         site_name,
         clean_html: Some(html.to_string()),
+        requires_live_browser: false,
         blocks,
         links,
         fetched_at: Utc::now(),
     }
+}
+
+pub fn looks_like_skeleton_reader_html(doc: &ReaderDocument) -> bool {
+    if doc.requires_live_browser {
+        return true;
+    }
+    let Some(html) = doc.clean_html.as_deref() else {
+        return false;
+    };
+    let lower = html.to_ascii_lowercase();
+    let plain_len = doc.plain_text().trim().chars().count();
+    plain_len < 700
+        && (lower.contains("loading data")
+            || lower.contains("class=\"stat skeleton\"")
+            || lower.contains("skeleton")
+            || lower.contains("enable javascript"))
+}
+
+fn detect_requires_live_browser(raw_html: &str, doc: &ReaderDocument) -> bool {
+    let raw_lower = raw_html.to_ascii_lowercase();
+    let plain_len = doc.plain_text().trim().chars().count();
+
+    let has_canvas_or_chart = raw_lower.contains("<canvas")
+        || raw_lower.contains("chart.js")
+        || raw_lower.contains("plotly")
+        || raw_lower.contains("echarts")
+        || raw_lower.contains("vega-embed")
+        || raw_lower.contains("d3.min.js");
+
+    if has_canvas_or_chart && plain_len < 1200 {
+        return true;
+    }
+
+    looks_like_skeleton_reader_html(doc)
+}
+
+fn promote_lazy_images(html: &str) -> String {
+    if !html.contains("data-src=") && !html.contains("data-lazy-src=") {
+        return html.to_string();
+    }
+    html.replace("data-lazy-src=\"http", "src=\"http")
+        .replace("data-src=\"http", "src=\"http")
 }
 
 pub fn write_reader_html_file(
@@ -243,6 +291,15 @@ fn palette_for(theme: ReaderTheme) -> ThemePalette {
 }
 
 pub fn render_reader_html(doc: &ReaderDocument, theme: ReaderTheme) -> String {
+    render_reader_html_with_actions(doc, theme, None, None)
+}
+
+pub fn render_reader_html_with_actions(
+    doc: &ReaderDocument,
+    theme: ReaderTheme,
+    ask_endpoint: Option<&str>,
+    agent_label: Option<&str>,
+) -> String {
     let p = palette_for(theme);
     let escaped_title = escape_html(&doc.title);
     let escaped_url = escape_html(&doc.url);
@@ -258,6 +315,50 @@ pub fn render_reader_html(doc: &ReaderDocument, theme: ReaderTheme) -> String {
         String::new()
     } else {
         format!("<div class=\"meta\">{}</div>", meta_parts.join(" &middot; "))
+    };
+
+    let (ask_button_html, ask_script_html) = match ask_endpoint {
+        Some(endpoint) => {
+            let escaped_ep = escape_html(endpoint);
+            let label = escape_html(agent_label.unwrap_or("AI"));
+            let button = format!(
+                "<button id=\"vt-ask-ai\" class=\"action-btn\" type=\"button\">&#10022; Ask {label} <kbd>c</kbd></button>"
+            );
+            let script = format!(
+                r#"<script>
+(() => {{
+  const btn = document.getElementById('vt-ask-ai');
+  if (!btn) return;
+  const original = btn.innerHTML;
+  let busy = false;
+  async function triggerAsk() {{
+    if (busy) return;
+    busy = true;
+    btn.textContent = '✦ Launching…';
+    try {{
+      const res = await fetch('{escaped_ep}', {{ method: 'POST' }});
+      btn.textContent = res.ok ? '✦ Agent opened' : '✦ Launch failed';
+    }} catch (_) {{
+      btn.textContent = '✦ Launch failed';
+    }}
+    setTimeout(() => {{ btn.innerHTML = original; busy = false; }}, 1800);
+  }}
+  btn.addEventListener('click', triggerAsk);
+  window.addEventListener('keydown', (e) => {{
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const tag = (e.target && e.target.tagName || '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || (e.target && e.target.isContentEditable)) return;
+    if (e.key === 'c') {{
+      e.preventDefault();
+      triggerAsk();
+    }}
+  }});
+}})();
+</script>"#
+            );
+            (button, script)
+        }
+        None => (String::new(), String::new()),
     };
 
     let body_html = doc
@@ -324,19 +425,38 @@ pub fn render_reader_html(doc: &ReaderDocument, theme: ReaderTheme) -> String {
   .meta {{
     color: var(--muted);
     font-size: 0.92rem;
-    margin-bottom: 0.7rem;
+    margin-bottom: 0.85rem;
   }}
-  .source-link {{
-    display: inline-block;
+  .header-actions {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.6rem;
+    align-items: center;
+  }}
+  .source-link, .action-btn {{
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    font-family: inherit;
     font-size: 0.85rem;
     color: var(--accent);
     text-decoration: none;
     border: 1px solid var(--accent-border);
     background: var(--accent-bg);
-    padding: 0.25rem 0.65rem;
+    padding: 0.28rem 0.72rem;
     border-radius: 6px;
+    cursor: pointer;
   }}
-  .source-link:hover {{ background: var(--accent-bg-hover); }}
+  .source-link:hover, .action-btn:hover {{ background: var(--accent-bg-hover); }}
+  .action-btn kbd {{
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 0.76rem;
+    padding: 0.05rem 0.35rem;
+    border-radius: 4px;
+    border: 1px solid var(--accent-border);
+    background: var(--surface);
+    color: var(--fg);
+  }}
   article h1, article h2, article h3, article h4 {{
     color: var(--heading);
     line-height: 1.3;
@@ -345,7 +465,7 @@ pub fn render_reader_html(doc: &ReaderDocument, theme: ReaderTheme) -> String {
   }}
   article a {{ color: var(--accent); text-decoration-color: var(--accent-underline); text-underline-offset: 3px; }}
   article a:hover {{ text-decoration-color: var(--accent); }}
-  article img, article video, article figure {{
+  article img, article video, article figure, article svg {{
     max-width: 100%;
     height: auto;
     border-radius: 8px;
@@ -402,12 +522,16 @@ pub fn render_reader_html(doc: &ReaderDocument, theme: ReaderTheme) -> String {
     <header class="reader-header">
       <h1>{escaped_title}</h1>
       {meta_html}
-      <a class="source-link" href="{escaped_url}">Open Original Page &nearr;</a>
+      <div class="header-actions">
+        <a class="source-link" href="{escaped_url}">Open Original Page &nearr;</a>
+        {ask_button_html}
+      </div>
     </header>
     <article>
       {body_html}
     </article>
   </main>
+  {ask_script_html}
 </body>
 </html>
 "#,
@@ -808,5 +932,25 @@ mod tests {
         assert!(rendered.contains("<base href=\"https://example.org/post\" />"));
         assert!(rendered.contains("Fast Terminal Reading"));
         assert!(rendered.contains("#f4ecd8"));
+    }
+
+    #[test]
+    fn flags_interactive_chart_pages_for_live_browser() {
+        let html = r#"
+            <html>
+              <head>
+                <title>npm Registry Download Trend</title>
+                <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+              </head>
+              <body>
+                <main>
+                  <p>Total downloads across all packages on the npm registry</p>
+                  <div class="chart-container"><p>Loading data...</p><canvas id="chart"></canvas></div>
+                </main>
+              </body>
+            </html>
+        "#;
+        let doc = extract_reader_document("https://jonchurch.com/npm-global-trend/", html).unwrap();
+        assert!(doc.requires_live_browser);
     }
 }
