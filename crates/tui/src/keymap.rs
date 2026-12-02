@@ -256,6 +256,9 @@ pub fn handle_key_event(
                 };
             }
         }
+        KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            app.force_reload_article(cmd_tx);
+        }
         KeyCode::Char('r') => {
             if let Some(feed) = app.selected_feed().cloned() {
                 app.is_loading = true;

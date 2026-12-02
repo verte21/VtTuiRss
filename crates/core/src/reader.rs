@@ -6,7 +6,7 @@ use chrono::Utc;
 use dom_smoothie::{Config as ReadabilityConfig, Readability};
 use ego_tree::NodeRef;
 use reqwest::Client;
-use reqwest::header::USER_AGENT;
+use reqwest::header::{CONTENT_TYPE, USER_AGENT};
 use scraper::{Html, Node};
 use url::Url;
 
@@ -33,13 +33,80 @@ impl ArticleReader {
             .get(target_url)
             .header(USER_AGENT, READER_USER_AGENT)
             .send()
-            .await?
-            .error_for_status()?;
+            .await?;
 
+        let status = response.status();
         let final_url = response.url().to_string();
+
+        if matches!(status.as_u16(), 401 | 403 | 429 | 503) {
+            return Err(CoreError::BlockedByRemote {
+                url: final_url,
+                status: status.as_u16(),
+            });
+        }
+
+        let response = response.error_for_status()?;
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|val| val.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if is_non_html_media(&content_type, &final_url) {
+            return Ok(ReaderDocument {
+                url: final_url.clone(),
+                title: filename_from_url(&final_url).unwrap_or_else(|| final_url.clone()),
+                byline: None,
+                site_name: Url::parse(&final_url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(ToString::to_string)),
+                clean_html: None,
+                requires_live_browser: true,
+                blocks: vec![ReaderBlock::Paragraph(vec![InlineSpan::Plain(format!(
+                    "Non-HTML media ({content_type}) — opening directly in browser."
+                ))])],
+                links: Vec::new(),
+                fetched_at: Utc::now(),
+            });
+        }
+
         let html = response.text().await?;
         extract_reader_document(&final_url, &html)
     }
+}
+
+fn is_non_html_media(content_type: &str, url: &str) -> bool {
+    if content_type.starts_with("application/pdf")
+        || content_type.starts_with("image/")
+        || content_type.starts_with("video/")
+        || content_type.starts_with("audio/")
+        || content_type.starts_with("application/octet-stream")
+    {
+        return true;
+    }
+
+    if content_type.is_empty() {
+        let lower = url.to_ascii_lowercase();
+        let path_only = lower.split('?').next().unwrap_or(&lower);
+        return path_only.ends_with(".pdf")
+            || path_only.ends_with(".png")
+            || path_only.ends_with(".jpg")
+            || path_only.ends_with(".jpeg")
+            || path_only.ends_with(".webp")
+            || path_only.ends_with(".gif");
+    }
+
+    false
+}
+
+fn filename_from_url(url: &str) -> Option<String> {
+    let parsed = Url::parse(url).ok()?;
+    parsed
+        .path_segments()?
+        .next_back()
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
 }
 
 pub fn extract_reader_document(page_url: &str, html: &str) -> CoreResult<ReaderDocument> {
@@ -115,10 +182,29 @@ pub fn looks_like_skeleton_reader_html(doc: &ReaderDocument) -> bool {
         && (lower.contains("loading data")
             || lower.contains("class=\"stat skeleton\"")
             || lower.contains("skeleton")
-            || lower.contains("enable javascript"))
+            || lower.contains("enable javascript")
+            || lower.contains("javascript is not available")
+            || lower.contains("just a moment")
+            || lower.contains("verify you are human")
+            || lower.contains("checking your browser")
+            || lower.contains("please enable cookies"))
+}
+
+pub fn is_bot_challenge_html(raw_html: &str) -> bool {
+    let lower = raw_html.to_ascii_lowercase();
+    lower.contains("cf-browser-verification")
+        || lower.contains("attention required! | cloudflare")
+        || lower.contains("just a moment...")
+        || lower.contains("verify you are human")
+        || lower.contains("javascript is not available")
+        || (lower.contains("enable javascript") && raw_html.len() < 15_000)
 }
 
 fn detect_requires_live_browser(raw_html: &str, doc: &ReaderDocument) -> bool {
+    if is_bot_challenge_html(raw_html) {
+        return true;
+    }
+
     let raw_lower = raw_html.to_ascii_lowercase();
     let plain_len = doc.plain_text().trim().chars().count();
 
@@ -137,11 +223,157 @@ fn detect_requires_live_browser(raw_html: &str, doc: &ReaderDocument) -> bool {
 }
 
 fn promote_lazy_images(html: &str) -> String {
-    if !html.contains("data-src=") && !html.contains("data-lazy-src=") {
+    if !html.contains("<img") && !html.contains("<IMG") {
         return html.to_string();
     }
-    html.replace("data-lazy-src=\"http", "src=\"http")
-        .replace("data-src=\"http", "src=\"http")
+
+    let mut result = String::with_capacity(html.len());
+    let mut rest = html;
+
+    while let Some(idx) = find_img_tag_start(rest) {
+        result.push_str(&rest[..idx]);
+        let after_start = &rest[idx..];
+        let Some(end_rel) = after_start.find('>') else {
+            result.push_str(after_start);
+            return result;
+        };
+        let tag = &after_start[..=end_rel];
+        result.push_str(&rewrite_single_img_tag(tag));
+        rest = &after_start[end_rel + 1..];
+    }
+    result.push_str(rest);
+    result
+}
+
+fn find_img_tag_start(input: &str) -> Option<usize> {
+    let bytes = input.as_bytes();
+    for i in 0..bytes.len().saturating_sub(4) {
+        if bytes[i] == b'<'
+            && bytes[i + 1].eq_ignore_ascii_case(&b'i')
+            && bytes[i + 2].eq_ignore_ascii_case(&b'm')
+            && bytes[i + 3].eq_ignore_ascii_case(&b'g')
+            && matches!(bytes.get(i + 4), Some(b' ' | b'\t' | b'\n' | b'\r' | b'/'))
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn rewrite_single_img_tag(tag: &str) -> String {
+    let current_src = extract_attr_value(tag, "src");
+    let has_real_src = current_src.as_deref().is_some_and(|s| {
+        let trimmed = s.trim();
+        !trimmed.is_empty() && !trimmed.starts_with("data:")
+    });
+
+    if has_real_src {
+        return tag.to_string();
+    }
+
+    let replacement_url = extract_attr_value(tag, "data-src")
+        .or_else(|| extract_attr_value(tag, "data-lazy-src"))
+        .or_else(|| extract_attr_value(tag, "data-original"))
+        .or_else(|| extract_attr_value(tag, "data-actualsrc"))
+        .or_else(|| {
+            extract_attr_value(tag, "data-srcset")
+                .or_else(|| extract_attr_value(tag, "srcset"))
+                .and_then(|set| first_url_from_srcset(&set))
+        });
+
+    let Some(real_url) = replacement_url.filter(|u| !u.trim().is_empty()) else {
+        return tag.to_string();
+    };
+
+    let cleaned = strip_attr(tag, "src");
+    let escaped = escape_html(real_url.trim());
+    if let Some(prefix) = cleaned.strip_suffix("/>") {
+        format!("{prefix} src=\"{escaped}\" />")
+    } else if let Some(prefix) = cleaned.strip_suffix('>') {
+        format!("{prefix} src=\"{escaped}\">")
+    } else {
+        cleaned
+    }
+}
+
+fn extract_attr_value(tag: &str, attr_name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let needle = format!("{attr_name}=");
+    let mut search_from = 0;
+
+    while let Some(pos) = lower[search_from..].find(&needle) {
+        let abs = search_from + pos;
+        let prev_is_boundary = abs == 0
+            || lower.as_bytes()[abs - 1].is_ascii_whitespace()
+            || lower.as_bytes()[abs - 1] == b'<';
+        if !prev_is_boundary {
+            search_from = abs + needle.len();
+            continue;
+        }
+        let val_start = abs + needle.len();
+        let after = &tag[val_start..];
+        let mut chars = after.chars();
+        let quote = chars.next()?;
+        if quote == '"' || quote == '\'' {
+            let rest = &after[quote.len_utf8()..];
+            let end = rest.find(quote)?;
+            return Some(rest[..end].to_string());
+        } else {
+            let end = after
+                .find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+                .unwrap_or(after.len());
+            return Some(after[..end].to_string());
+        }
+    }
+    None
+}
+
+fn strip_attr(tag: &str, attr_name: &str) -> String {
+    let lower = tag.to_ascii_lowercase();
+    let needle = format!("{attr_name}=");
+    let mut search_from = 0;
+
+    while let Some(pos) = lower[search_from..].find(&needle) {
+        let abs = search_from + pos;
+        let prev_is_boundary = abs > 0 && lower.as_bytes()[abs - 1].is_ascii_whitespace();
+        if !prev_is_boundary {
+            search_from = abs + needle.len();
+            continue;
+        }
+        let val_start = abs + needle.len();
+        let after = &tag[val_start..];
+        let end_rel = match after.chars().next() {
+            Some(q @ ('"' | '\'')) => {
+                let rest = &after[q.len_utf8()..];
+                rest.find(q).map(|i| q.len_utf8() + i + q.len_utf8())
+            }
+            Some(_) => Some(
+                after
+                    .find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+                    .unwrap_or(after.len()),
+            ),
+            None => None,
+        };
+        if let Some(rel) = end_rel {
+            let remove_start = abs - 1;
+            let remove_end = val_start + rel;
+            let mut out = String::with_capacity(tag.len());
+            out.push_str(&tag[..remove_start]);
+            out.push_str(&tag[remove_end..]);
+            return out;
+        }
+        break;
+    }
+    tag.to_string()
+}
+
+fn first_url_from_srcset(srcset: &str) -> Option<String> {
+    srcset
+        .split(',')
+        .filter_map(|candidate| candidate.split_whitespace().next())
+        .map(str::trim)
+        .find(|u| !u.is_empty() && !u.starts_with("data:"))
+        .map(ToString::to_string)
 }
 
 pub fn write_reader_html_file(
@@ -374,6 +606,7 @@ pub fn render_reader_html_with_actions(
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="referrer" content="no-referrer" />
 <base href="{escaped_url}" />
 <title>{escaped_title}</title>
 <style>
@@ -952,5 +1185,31 @@ mod tests {
         "#;
         let doc = extract_reader_document("https://jonchurch.com/npm-global-trend/", html).unwrap();
         assert!(doc.requires_live_browser);
+    }
+
+    #[test]
+    fn promotes_relative_lazy_images_and_replaces_data_uri_placeholder() {
+        let html = r#"
+            <html>
+              <head><title>Lazy Image Article</title></head>
+              <body>
+                <article>
+                  <h1>Lazy Image Article</h1>
+                  <p>First long paragraph describing modern lazy-loading image patterns across Next.js, Astro, and Substack blogs so Readability scores this article clearly.</p>
+                  <p>Second paragraph with enough prose to pass Readability content scoring thresholds reliably during extraction.</p>
+                  <p><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" data-src="/assets/diagram.png" alt="Diagram" /></p>
+                </article>
+              </body>
+            </html>
+        "#;
+        let doc = extract_reader_document("https://example.org/posts/lazy", html).unwrap();
+        assert!(!doc.requires_live_browser);
+        assert!(doc.blocks.iter().any(|b| matches!(
+            b,
+            ReaderBlock::Image { url, alt } if url == "https://example.org/assets/diagram.png" && alt == "Diagram"
+        )));
+
+        let rendered = super::render_reader_html(&doc, crate::domain::ReaderTheme::Midnight);
+        assert!(rendered.contains("content=\"no-referrer\""));
     }
 }

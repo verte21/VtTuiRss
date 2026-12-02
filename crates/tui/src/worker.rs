@@ -4,7 +4,9 @@ use chrono::Utc;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinSet;
 use vt_rss_core::discovery::FeedFetcher;
-use vt_rss_core::domain::{Feed, ReaderDocument, ReaderTheme};
+use vt_rss_core::domain::{
+    CoreError, Feed, InlineSpan, ReaderBlock, ReaderDocument, ReaderTheme,
+};
 use vt_rss_core::reader::{
     ArticleReader, document_from_fallback_html, looks_like_skeleton_reader_html,
 };
@@ -106,6 +108,7 @@ pub fn spawn_worker(
                         spawn_agent_attachment(
                             agent,
                             doc_from_page,
+                            terminal_browser.clone(),
                             agent_context_root.clone(),
                             event_tx.clone(),
                         );
@@ -256,6 +259,24 @@ pub fn spawn_worker(
                                     None => {
                                         let fetched_doc = match reader.fetch_article(&url).await {
                                             Ok(doc) => doc,
+                                            Err(CoreError::BlockedByRemote {
+                                                url: blocked_url,
+                                                status,
+                                            }) => ReaderDocument {
+                                                url: blocked_url,
+                                                title: fallback_title.clone(),
+                                                byline: fallback_byline.clone(),
+                                                site_name: fallback_site.clone(),
+                                                clean_html: None,
+                                                requires_live_browser: true,
+                                                blocks: vec![ReaderBlock::Paragraph(vec![
+                                                    InlineSpan::Plain(format!(
+                                                        "Site blocked automated fetch (HTTP {status}) — opening live in browser."
+                                                    )),
+                                                ])],
+                                                links: Vec::new(),
+                                                fetched_at: Utc::now(),
+                                            },
                                             Err(err) => {
                                                 if let Some(html) =
                                                     fallback_html.filter(|h| !h.trim().is_empty())
@@ -276,13 +297,15 @@ pub fn spawn_worker(
                                             }
                                         };
 
-                                        let to_cache = fetched_doc.clone();
-                                        let _ = tokio::task::spawn_blocking(move || {
-                                            if let Ok(repo) = FeedRepository::open(&db_path) {
-                                                let _ = repo.save_reader_cache(&to_cache);
-                                            }
-                                        })
-                                        .await;
+                                        if !fetched_doc.requires_live_browser {
+                                            let to_cache = fetched_doc.clone();
+                                            let _ = tokio::task::spawn_blocking(move || {
+                                                if let Ok(repo) = FeedRepository::open(&db_path) {
+                                                    let _ = repo.save_reader_cache(&to_cache);
+                                                }
+                                            })
+                                            .await;
+                                        }
 
                                         fetched_doc
                                     }
@@ -392,6 +415,7 @@ pub fn spawn_worker(
                             spawn_agent_attachment(
                                 agent,
                                 *document,
+                                terminal_browser.clone(),
                                 agent_context_root.clone(),
                                 event_tx.clone(),
                             );
@@ -407,6 +431,7 @@ pub fn spawn_worker(
                         } => {
                             let reader = reader.clone();
                             let db_path = db_path.clone();
+                            let browser = terminal_browser.clone();
                             let context_root = agent_context_root.clone();
                             let tx = event_tx.clone();
                             tokio::spawn(async move {
@@ -427,13 +452,15 @@ pub fn spawn_worker(
                                     Some(doc) => doc,
                                     None => match reader.fetch_article(&url).await {
                                         Ok(doc) => {
-                                            let to_cache = doc.clone();
-                                            let _ = tokio::task::spawn_blocking(move || {
-                                                if let Ok(repo) = FeedRepository::open(&db_path) {
-                                                    let _ = repo.save_reader_cache(&to_cache);
-                                                }
-                                            })
-                                            .await;
+                                            if !doc.requires_live_browser {
+                                                let to_cache = doc.clone();
+                                                let _ = tokio::task::spawn_blocking(move || {
+                                                    if let Ok(repo) = FeedRepository::open(&db_path) {
+                                                        let _ = repo.save_reader_cache(&to_cache);
+                                                    }
+                                                })
+                                                .await;
+                                            }
                                             doc
                                         }
                                         Err(_) => document_from_fallback_html(
@@ -446,7 +473,7 @@ pub fn spawn_worker(
                                     },
                                 };
 
-                                spawn_agent_attachment(agent, document, context_root, tx);
+                                spawn_agent_attachment(agent, document, browser, context_root, tx);
                             });
                         }
                     }
@@ -458,11 +485,35 @@ pub fn spawn_worker(
 
 fn spawn_agent_attachment(
     agent: DetectedAgent,
-    document: ReaderDocument,
+    mut document: ReaderDocument,
+    browser: Option<TerminalBrowser>,
     context_root: PathBuf,
     tx: UnboundedSender<WorkerEvent>,
 ) {
     tokio::spawn(async move {
+        let needs_live_dom = looks_like_skeleton_reader_html(&document)
+            || document.plain_text().trim().chars().count() < 400;
+
+        if needs_live_dom
+            && let Some(ref browser) = browser
+            && let Some((live_title, live_url, live_text)) = browser.extract_live_page_text().await
+        {
+            if !live_title.trim().is_empty() {
+                document.title = live_title;
+            }
+            if live_url.starts_with("http://") || live_url.starts_with("https://") {
+                if !live_url.starts_with("http://127.0.0.1:") {
+                    document.url = live_url;
+                }
+            }
+            document.blocks = live_text
+                .split("\n\n")
+                .map(str::trim)
+                .filter(|chunk| !chunk.is_empty())
+                .map(|chunk| ReaderBlock::Paragraph(vec![InlineSpan::Plain(chunk.to_string())]))
+                .collect();
+        }
+
         let doc_for_md = document.clone();
         let written = tokio::task::spawn_blocking(move || {
             write_article_context_markdown(&context_root, &doc_for_md)

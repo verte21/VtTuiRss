@@ -343,6 +343,44 @@ impl AppState {
         }
     }
 
+    pub fn force_reload_article(&mut self, cmd_tx: &UnboundedSender<WorkerCommand>) {
+        let Some(article) = self
+            .opened_article
+            .clone()
+            .or_else(|| self.selected_article().cloned())
+        else {
+            return;
+        };
+
+        self.opened_article = Some(article.clone());
+        self.reader_scroll = 0;
+        self.latest_reader_request_id = self.latest_reader_request_id.wrapping_add(1);
+        let request_id = self.latest_reader_request_id;
+        self.is_loading = true;
+        self.status_message = format!("Force reloading (bypass cache): {}", article.title);
+
+        let browser_target = if self.has_terminal_browser && !self.reader_fullscreen {
+            Some(OpenTarget::Split)
+        } else {
+            None
+        };
+        let fallback_html = article
+            .content_html
+            .or_else(|| article.summary.map(|s| format!("<p>{s}</p>")));
+
+        let _ = cmd_tx.send(WorkerCommand::FetchReader {
+            request_id,
+            url: article.url,
+            fallback_title: article.title,
+            fallback_byline: article.author,
+            fallback_site: Some(article.feed_title),
+            fallback_html,
+            bypass_cache: true,
+            browser_target,
+            theme: self.reader_theme,
+        });
+    }
+
     pub fn open_selected_article(
         &mut self,
         cmd_tx: &UnboundedSender<WorkerCommand>,

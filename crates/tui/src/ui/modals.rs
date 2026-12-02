@@ -307,7 +307,7 @@ pub fn render_modal(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rect
                 help_row("f / H / L", "Follow link / Back / Forward in TUI Reader", p),
                 help_row("o", "Open current URL in default OS browser", p),
                 help_row("a / d", "Add feed (auto-discovery) / delete selected feed", p),
-                help_row("r / R", "Refresh selected feed / refresh all feeds", p),
+                help_row("r / R / Ctrl+r", "Refresh feed / refresh all / force-reload article", p),
                 help_row("m / A / s", "Toggle read / mark feed read / star article", p),
                 help_row("/ / e", "Full-text search (FTS5) / export feeds.toml", p),
                 help_row("q / Esc", "Exit modal / TUI Reader or quit", p),

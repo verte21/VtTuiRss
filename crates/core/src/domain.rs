@@ -16,6 +16,8 @@ pub enum CoreError {
     FeedNotFound(String),
     #[error("reader extraction error: {0}")]
     ReaderExtraction(String),
+    #[error("remote blocked automated fetch (HTTP {status}): {url}")]
+    BlockedByRemote { url: String, status: u16 },
     #[error("serialization error: {0}")]
     Serialization(String),
     #[error("I/O error: {0}")]

@@ -65,6 +65,43 @@ impl TerminalBrowser {
         Ok(true)
     }
 
+    pub async fn extract_live_page_text(&self) -> Option<(String, String, String)> {
+        let browser_key = self.current_tab_browser_key().await?;
+        let script = r#"JSON.stringify({title: document.title || "", url: location.href || "", text: document.body ? document.body.innerText.slice(0, 60000) : ""})"#;
+
+        let output = Command::new(&self.binary)
+            .args(["action", "--browser", &browser_key, "--", "eval", script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .await
+            .ok()?;
+
+        let _ = self
+            .run_silent(&["action", "--browser", &browser_key, "done"])
+            .await;
+
+        if !output.status.success() {
+            return None;
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let json_quote_start = stdout.find('"')?;
+        let json_encoded = stdout[json_quote_start..].trim();
+        let inner_json: String = serde_json::from_str(json_encoded).ok()?;
+        let parsed: serde_json::Value = serde_json::from_str(&inner_json).ok()?;
+
+        let title = parsed.get("title")?.as_str()?.to_string();
+        let url = parsed.get("url")?.as_str()?.to_string();
+        let text = parsed.get("text")?.as_str()?.trim().to_string();
+        if text.is_empty() {
+            None
+        } else {
+            Some((title, url, text))
+        }
+    }
+
     async fn open_in_split_reuse(&self, url: &str) -> Result<(), String> {
         if let Some(browser_key) = self.current_tab_browser_key().await
             && self.navigate_existing_tab(&browser_key, url).await.is_ok()
