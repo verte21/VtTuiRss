@@ -124,8 +124,9 @@ impl LocalReaderServer {
         doc.url.hash(&mut hasher);
         let key = format!("{:016x}", hasher.finish());
 
-        let ask_endpoint = agent_label.map(|_| format!("/ask/{key}"));
-        let close_endpoint = is_popup.then(|| format!("/close/{key}"));
+        let ask_endpoint = agent_label.map(|_| format!("http://127.0.0.1:{}/ask/{key}", self.port));
+        let close_endpoint =
+            is_popup.then(|| format!("http://127.0.0.1:{}/close/{key}", self.port));
         let html = render_reader_html_with_actions(
             doc,
             theme,

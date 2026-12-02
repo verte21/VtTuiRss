@@ -283,44 +283,25 @@ impl AppState {
             return;
         };
 
-        if let Some(doc) = self.active_document.clone()
-            && (self.reader_fullscreen
-                || self
-                    .opened_article
-                    .as_ref()
-                    .is_some_and(|a| a.url == doc.url))
-            && doc.clean_html.is_some()
-        {
-            self.is_loading = true;
-            self.status_message = format!("Launching {} for '{}'…", agent.name, doc.title);
-            let _ = cmd_tx.send(WorkerCommand::AttachAgentToDocument {
-                agent,
-                document: Box::new(doc),
-            });
-            return;
-        }
+        let target = if self.reader_fullscreen {
+            self.active_document
+                .as_ref()
+                .map(|doc| (doc.title.clone(), doc.url.clone()))
+        } else {
+            self.opened_article
+                .as_ref()
+                .map(|article| (article.title.clone(), article.url.clone()))
+        };
 
-        let Some(article) = self.opened_article.clone() else {
+        let Some((title, url)) = target else {
             self.status_message =
                 "Open an article first (Enter/b/z), then press 'c' to attach AI".to_string();
             return;
         };
 
         self.is_loading = true;
-        self.status_message = format!("Launching {} for '{}'…", agent.name, article.title);
-
-        let fallback_html = article
-            .content_html
-            .or_else(|| article.summary.map(|s| format!("<p>{s}</p>")));
-
-        let _ = cmd_tx.send(WorkerCommand::AttachAgentToArticle {
-            agent,
-            url: article.url,
-            fallback_title: article.title,
-            fallback_byline: article.author,
-            fallback_site: Some(article.feed_title),
-            fallback_html,
-        });
+        self.status_message = format!("Launching {} for '{title}'…", agent.name);
+        let _ = cmd_tx.send(WorkerCommand::AttachAgentToUrl { agent, title, url });
     }
 
     pub fn set_reader_theme(

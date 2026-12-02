@@ -14,7 +14,7 @@ use vt_rss_core::reader::{
 };
 use vt_rss_core::storage::FeedRepository;
 
-use crate::agents::{DetectedAgent, launch_agent_popup, write_article_context_markdown};
+use crate::agents::{DetectedAgent, launch_agent_popup};
 use crate::browser::{OpenTarget, TerminalBrowser};
 use crate::reader_server::LocalReaderServer;
 
@@ -48,17 +48,10 @@ pub enum WorkerCommand {
     },
     SetActiveAgent(DetectedAgent),
     ClosePopup,
-    AttachAgentToDocument {
+    AttachAgentToUrl {
         agent: DetectedAgent,
-        document: Box<ReaderDocument>,
-    },
-    AttachAgentToArticle {
-        agent: DetectedAgent,
+        title: String,
         url: String,
-        fallback_title: String,
-        fallback_byline: Option<String>,
-        fallback_site: Option<String>,
-        fallback_html: Option<String>,
     },
 }
 
@@ -88,7 +81,6 @@ pub enum WorkerEvent {
 
 pub fn spawn_worker(
     db_path: PathBuf,
-    data_dir: PathBuf,
     reader_server: Option<LocalReaderServer>,
     mut active_agent: Option<DetectedAgent>,
     mut cmd_rx: UnboundedReceiver<WorkerCommand>,
@@ -103,7 +95,6 @@ pub fn spawn_worker(
         };
         let reader = ArticleReader::new(fetcher.client().clone());
         let terminal_browser = TerminalBrowser::detect();
-        let agent_context_root = data_dir.join("agent-context");
         let popup_layer: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
         loop {
@@ -125,9 +116,8 @@ pub fn spawn_worker(
                     if let Some(agent) = active_agent.clone() {
                         spawn_agent_attachment(
                             agent,
-                            doc_from_page,
-                            terminal_browser.clone(),
-                            agent_context_root.clone(),
+                            doc_from_page.title,
+                            doc_from_page.url,
                             event_tx.clone(),
                         );
                     } else {
@@ -467,70 +457,8 @@ pub fn spawn_worker(
                             });
                         }
 
-                        WorkerCommand::AttachAgentToDocument { agent, document } => {
-                            spawn_agent_attachment(
-                                agent,
-                                *document,
-                                terminal_browser.clone(),
-                                agent_context_root.clone(),
-                                event_tx.clone(),
-                            );
-                        }
-
-                        WorkerCommand::AttachAgentToArticle {
-                            agent,
-                            url,
-                            fallback_title,
-                            fallback_byline,
-                            fallback_site,
-                            fallback_html,
-                        } => {
-                            let reader = reader.clone();
-                            let db_path = db_path.clone();
-                            let browser = terminal_browser.clone();
-                            let context_root = agent_context_root.clone();
-                            let tx = event_tx.clone();
-                            tokio::spawn(async move {
-                                let cached_doc = {
-                                    let cache_db = db_path.clone();
-                                    let cache_url = url.clone();
-                                    tokio::task::spawn_blocking(move || {
-                                        let repo = FeedRepository::open(&cache_db)?;
-                                        repo.load_reader_cache(&cache_url)
-                                    })
-                                    .await
-                                    .ok()
-                                    .and_then(|res| res.ok())
-                                    .flatten()
-                                };
-
-                                let document = match cached_doc {
-                                    Some(doc) => doc,
-                                    None => match reader.fetch_article(&url).await {
-                                        Ok(doc) => {
-                                            if !doc.requires_live_browser {
-                                                let to_cache = doc.clone();
-                                                let _ = tokio::task::spawn_blocking(move || {
-                                                    if let Ok(repo) = FeedRepository::open(&db_path) {
-                                                        let _ = repo.save_reader_cache(&to_cache);
-                                                    }
-                                                })
-                                                .await;
-                                            }
-                                            doc
-                                        }
-                                        Err(_) => document_from_fallback_html(
-                                            &url,
-                                            &fallback_title,
-                                            fallback_byline,
-                                            fallback_site,
-                                            fallback_html.as_deref().unwrap_or(""),
-                                        ),
-                                    },
-                                };
-
-                                spawn_agent_attachment(agent, document, browser, context_root, tx);
-                            });
+                        WorkerCommand::AttachAgentToUrl { agent, title, url } => {
+                            spawn_agent_attachment(agent, title, url, event_tx.clone());
                         }
                     }
                 }
@@ -541,61 +469,19 @@ pub fn spawn_worker(
 
 fn spawn_agent_attachment(
     agent: DetectedAgent,
-    mut document: ReaderDocument,
-    browser: Option<TerminalBrowser>,
-    context_root: PathBuf,
+    title: String,
+    url: String,
     tx: UnboundedSender<WorkerEvent>,
 ) {
     tokio::spawn(async move {
-        let needs_live_dom = looks_like_skeleton_reader_html(&document)
-            || document.plain_text().trim().chars().count() < 400;
-
-        if needs_live_dom
-            && let Some(ref browser) = browser
-            && let Some((live_title, live_url, live_text)) = browser.extract_live_page_text().await
-        {
-            if !live_title.trim().is_empty() {
-                document.title = live_title;
-            }
-            if live_url.starts_with("http://") || live_url.starts_with("https://") {
-                if !live_url.starts_with("http://127.0.0.1:") {
-                    document.url = live_url;
-                }
-            }
-            document.blocks = live_text
-                .split("\n\n")
-                .map(str::trim)
-                .filter(|chunk| !chunk.is_empty())
-                .map(|chunk| ReaderBlock::Paragraph(vec![InlineSpan::Plain(chunk.to_string())]))
-                .collect();
-        }
-
-        let doc_for_md = document.clone();
-        let written = tokio::task::spawn_blocking(move || {
-            write_article_context_markdown(&context_root, &doc_for_md)
-        })
-        .await;
-
-        match written {
-            Ok(Ok((article_dir, _))) => {
-                match launch_agent_popup(&agent, &document, &article_dir).await {
-                    Ok(()) => {
-                        let _ = tx.send(WorkerEvent::BrowserOpened {
-                            label: format!("Attached {} → {}", agent.name, document.title),
-                        });
-                    }
-                    Err(err) => {
-                        let _ = tx.send(WorkerEvent::Error(err));
-                    }
-                }
-            }
-            Ok(Err(err)) => {
-                let _ = tx.send(WorkerEvent::Error(format!(
-                    "Failed writing article context: {err}"
-                )));
+        match launch_agent_popup(&agent, &title, &url).await {
+            Ok(()) => {
+                let _ = tx.send(WorkerEvent::BrowserOpened {
+                    label: format!("Attached {} → {title}", agent.name),
+                });
             }
             Err(err) => {
-                let _ = tx.send(WorkerEvent::Error(err.to_string()));
+                let _ = tx.send(WorkerEvent::Error(err));
             }
         }
     });

@@ -1,10 +1,7 @@
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use tokio::process::Command;
-use vt_rss_core::domain::{InlineSpan, ReaderBlock, ReaderDocument};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetectedAgent {
@@ -89,25 +86,10 @@ pub fn detect_installed_agents() -> Vec<DetectedAgent> {
     found
 }
 
-pub fn write_article_context_markdown(
-    context_root: &Path,
-    doc: &ReaderDocument,
-) -> std::io::Result<(PathBuf, PathBuf)> {
-    let mut hasher = DefaultHasher::new();
-    doc.url.hash(&mut hasher);
-    let slug = format!("article-{:016x}", hasher.finish());
-    let article_dir = context_root.join(slug);
-    std::fs::create_dir_all(&article_dir)?;
-
-    let md_path = article_dir.join("article.md");
-    std::fs::write(&md_path, format_article_markdown(doc))?;
-    Ok((article_dir, md_path))
-}
-
 pub async fn launch_agent_popup(
     agent: &DetectedAgent,
-    doc: &ReaderDocument,
-    article_dir: &Path,
+    title: &str,
+    url: &str,
 ) -> Result<(), String> {
     let rex_bin = find_binary("rex", &["/opt/homebrew/bin/rex", "/usr/local/bin/rex"])
         .ok_or_else(|| "rex CLI not found on PATH".to_string())?;
@@ -115,14 +97,19 @@ pub async fn launch_agent_popup(
         .map_err(|_| "REX_SESSION not set — floating agent window requires Rex".to_string())?;
 
     let prompt = format!(
-        "Load ./article.md in this workspace (Title: \"{}\", URL: {}) into context and confirm in one short line that you are ready for my questions.",
-        doc.title.replace('"', "'"),
-        doc.url
+        "I am reading \"{}\" ({}). Open/read this page as context for my questions and reply in one short line when ready.",
+        title.replace('"', "'"),
+        url
     );
 
-    let command = build_agent_command(agent, article_dir, &prompt);
+    let command = build_agent_command(agent, &prompt);
     let window_id = current_rex_window_id(&rex_bin, &session_id).await;
     let label = format!("AI: {}", agent.name);
+    let path_prepend: Vec<String> = agent
+        .binary
+        .parent()
+        .map(|p| vec![p.to_string_lossy().to_string()])
+        .unwrap_or_default();
 
     let mut payload = serde_json::json!({
         "bounds": [0.46, 0.08, 0.50, 0.84],
@@ -133,7 +120,7 @@ pub async fn launch_agent_popup(
                 "label": label,
                 "options": {
                     "shell": "none",
-                    "cwd": article_dir.to_string_lossy().to_string(),
+                    "path_prepend": path_prepend,
                     "command": command
                 }
             }
@@ -175,37 +162,13 @@ pub async fn launch_agent_popup(
     }
 }
 
-fn build_agent_command(agent: &DetectedAgent, article_dir: &Path, prompt: &str) -> Vec<String> {
+fn build_agent_command(agent: &DetectedAgent, prompt: &str) -> Vec<String> {
     let bin = agent.binary.to_string_lossy().to_string();
-    let dir = article_dir.to_string_lossy().to_string();
     match agent.id {
-        "agy" => vec![
-            bin,
-            "--add-dir".to_string(),
-            dir,
-            "--prompt-interactive".to_string(),
-            prompt.to_string(),
-        ],
-        "opencode" | "opencode2" => vec![
-            bin,
-            dir,
-            "--prompt".to_string(),
-            prompt.to_string(),
-        ],
-        "gemini" => vec![
-            bin,
-            "--prompt-interactive".to_string(),
-            prompt.to_string(),
-        ],
-        "claude" => vec![bin, prompt.to_string()],
-        "codex" => vec![bin, prompt.to_string()],
-        "aider" => vec![
-            bin,
-            "--read".to_string(),
-            "article.md".to_string(),
-            "--message".to_string(),
-            prompt.to_string(),
-        ],
+        "agy" | "gemini" => vec![bin, "--prompt-interactive".to_string(), prompt.to_string()],
+        "opencode" | "opencode2" => vec![bin, "--prompt".to_string(), prompt.to_string()],
+        "claude" | "codex" => vec![bin, prompt.to_string()],
+        "aider" => vec![bin, "--message".to_string(), prompt.to_string()],
         _ => vec![bin, prompt.to_string()],
     }
 }
@@ -229,75 +192,6 @@ async fn current_rex_window_id(rex_bin: &Path, session_id: &str) -> Option<Strin
         .pointer("/block/window_id")
         .and_then(|v| v.as_str())
         .map(ToString::to_string)
-}
-
-pub fn format_article_markdown(doc: &ReaderDocument) -> String {
-    let mut out = String::new();
-    out.push_str(&format!("# {}\n\n", doc.title));
-    out.push_str(&format!("- **URL**: {}\n", doc.url));
-    if let Some(site) = &doc.site_name {
-        out.push_str(&format!("- **Site**: {site}\n"));
-    }
-    if let Some(byline) = &doc.byline {
-        out.push_str(&format!("- **Author**: {byline}\n"));
-    }
-    out.push_str("\n---\n\n");
-
-    for block in &doc.blocks {
-        match block {
-            ReaderBlock::Heading { level, text } => {
-                let hashes = "#".repeat((*level as usize).clamp(1, 6));
-                out.push_str(&format!("{hashes} {text}\n\n"));
-            }
-            ReaderBlock::Paragraph(spans) => {
-                out.push_str(&spans_to_markdown(spans));
-                out.push_str("\n\n");
-            }
-            ReaderBlock::Blockquote(text) => {
-                out.push_str(&format!("> {text}\n\n"));
-            }
-            ReaderBlock::CodeBlock { language, code } => {
-                let lang = language.as_deref().unwrap_or("");
-                out.push_str(&format!("```{lang}\n{code}\n```\n\n"));
-            }
-            ReaderBlock::ListItem { ordered, spans } => {
-                let prefix = match ordered {
-                    Some(n) => format!("{n}. "),
-                    None => "- ".to_string(),
-                };
-                out.push_str(&format!("{prefix}{}\n", spans_to_markdown(spans)));
-            }
-            ReaderBlock::Image { alt, url } => {
-                out.push_str(&format!("![{alt}]({url})\n\n"));
-            }
-            ReaderBlock::HorizontalRule => {
-                out.push_str("---\n\n");
-            }
-        }
-    }
-
-    if !doc.links.is_empty() {
-        out.push_str("\n## Referenced Links\n\n");
-        for link in &doc.links {
-            out.push_str(&format!("[{}]: {} — {}\n", link.index, link.url, link.label));
-        }
-    }
-
-    out
-}
-
-fn spans_to_markdown(spans: &[InlineSpan]) -> String {
-    let mut out = String::new();
-    for span in spans {
-        match span {
-            InlineSpan::Plain(t) => out.push_str(t),
-            InlineSpan::Strong(t) => out.push_str(&format!("**{t}**")),
-            InlineSpan::Emphasis(t) => out.push_str(&format!("*{t}*")),
-            InlineSpan::InlineCode(t) => out.push_str(&format!("`{t}`")),
-            InlineSpan::Link { text, index } => out.push_str(&format!("[{text}][{index}]")),
-        }
-    }
-    out
 }
 
 fn find_binary(binary_name: &str, extra_paths: &[&str]) -> Option<PathBuf> {

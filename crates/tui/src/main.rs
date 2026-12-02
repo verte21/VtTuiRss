@@ -94,7 +94,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
     spawn_worker(
         db_path,
-        data_dir,
         reader_server,
         initial_agent,
         cmd_rx,
