@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use chrono::Utc;
 use tokio::sync::mpsc::UnboundedSender;
 use vt_rss_core::domain::{
-    Article, ArticleFilter, CoreResult, Feed, InlineSpan, ReaderBlock, ReaderDocument, ReaderTheme,
+    Article, ArticleFilter, CoreResult, DefaultOpenMode, Feed, InlineSpan, ReaderBlock,
+    ReaderDocument, ReaderTheme,
 };
 use vt_rss_core::export::{export_feeds_toml, write_text_file};
 use vt_rss_core::history::NavigationHistory;
@@ -59,6 +60,9 @@ pub enum ModalState {
     AgentPicker {
         selected_idx: usize,
     },
+    OpenModePicker {
+        selected_idx: usize,
+    },
     Help,
 }
 
@@ -78,6 +82,7 @@ pub struct AppState {
     pub history: NavigationHistory,
     pub has_terminal_browser: bool,
     pub reader_theme: ReaderTheme,
+    pub default_open_mode: DefaultOpenMode,
     pub detected_agents: Vec<DetectedAgent>,
     pub preferred_agent_id: Option<String>,
     pub latest_reader_request_id: u64,
@@ -101,6 +106,12 @@ impl AppState {
             .map(ReaderTheme::from_id)
             .unwrap_or_default();
 
+        let default_open_mode = repo
+            .get_setting("default_open_mode")?
+            .as_deref()
+            .map(DefaultOpenMode::from_id)
+            .unwrap_or_default();
+
         let preferred_agent_id = repo
             .get_setting("preferred_agent")?
             .filter(|id| detected_agents.iter().any(|a| a.id == id));
@@ -121,6 +132,7 @@ impl AppState {
             history: NavigationHistory::new(),
             has_terminal_browser,
             reader_theme,
+            default_open_mode,
             detected_agents,
             preferred_agent_id,
             latest_reader_request_id: 0,
@@ -302,6 +314,34 @@ impl AppState {
         self.is_loading = true;
         self.status_message = format!("Launching {} for '{title}'…", agent.name);
         let _ = cmd_tx.send(WorkerCommand::AttachAgentToUrl { agent, title, url });
+    }
+
+    pub fn set_default_open_mode(&mut self, mode: DefaultOpenMode) {
+        self.default_open_mode = mode;
+        let _ = self.repo.set_setting("default_open_mode", mode.id());
+        self.status_message = format!("Default open mode set to {}", mode.label());
+    }
+
+    pub fn open_selected_with_default_mode(
+        &mut self,
+        cmd_tx: &UnboundedSender<WorkerCommand>,
+        target: OpenTarget,
+    ) {
+        match self.default_open_mode {
+            DefaultOpenMode::ReaderMode => {
+                if self.has_terminal_browser {
+                    self.open_selected_article(cmd_tx, false, Some(target));
+                } else {
+                    self.open_selected_article(cmd_tx, true, None);
+                }
+            }
+            DefaultOpenMode::FullPage => {
+                self.open_selected_live_in_browser(cmd_tx, target);
+            }
+            DefaultOpenMode::TextOnly => {
+                self.open_selected_article(cmd_tx, true, None);
+            }
+        }
     }
 
     pub fn set_reader_theme(

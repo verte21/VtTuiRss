@@ -112,6 +112,56 @@ pub enum ReaderBlock {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum DefaultOpenMode {
+    #[default]
+    ReaderMode,
+    FullPage,
+    TextOnly,
+}
+
+impl DefaultOpenMode {
+    pub const ALL: [DefaultOpenMode; 3] = [
+        DefaultOpenMode::ReaderMode,
+        DefaultOpenMode::FullPage,
+        DefaultOpenMode::TextOnly,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            DefaultOpenMode::ReaderMode => "reader",
+            DefaultOpenMode::FullPage => "full-page",
+            DefaultOpenMode::TextOnly => "text",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DefaultOpenMode::ReaderMode => "Reader Mode",
+            DefaultOpenMode::FullPage => "Full Page",
+            DefaultOpenMode::TextOnly => "Text Only",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            DefaultOpenMode::ReaderMode => {
+                "Themed Reader HTML in terminal-browser (auto-live for charts/PDFs)"
+            }
+            DefaultOpenMode::FullPage => "Live interactive webpage directly in terminal-browser",
+            DefaultOpenMode::TextOnly => "Built-in Full-Screen TUI text reader (no browser)",
+        }
+    }
+
+    pub fn from_id(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "full-page" | "full" | "live" => DefaultOpenMode::FullPage,
+            "text" | "tui" => DefaultOpenMode::TextOnly,
+            _ => DefaultOpenMode::ReaderMode,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ReaderTheme {
     #[default]
     Midnight,

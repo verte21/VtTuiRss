@@ -79,6 +79,11 @@ fn render_top_bar(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rect) 
     }
 
     let mut right_spans: Vec<Span<'static>> = Vec::new();
+    right_spans.push(Span::styled(
+        format!(" ▸ {} ", app.default_open_mode.label()),
+        Style::default().fg(p.accent).bg(p.surface_alt),
+    ));
+    right_spans.push(Span::raw(" "));
     if let Some(agent) = app.active_agent() {
         right_spans.push(Span::styled(
             format!(" ✦ {} ", agent.id),
@@ -177,12 +182,11 @@ fn render_keycap_bar(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rec
         ]
     } else if area.width >= 105 {
         vec![
-            ("Enter", "split"),
-            ("t", "new tab"),
+            ("Enter", "open"),
+            ("t", "tab"),
             ("p", "popup"),
-            ("b", "live"),
+            ("M", "mode"),
             ("c", "ask AI"),
-            ("C", "agents"),
             ("T", "theme"),
             ("a", "add"),
             ("/", "search"),
@@ -191,12 +195,12 @@ fn render_keycap_bar(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rec
         ]
     } else {
         vec![
-            ("Enter", "split"),
+            ("Enter", "open"),
             ("t", "tab"),
             ("p", "popup"),
+            ("M", "mode"),
             ("c", "AI"),
             ("T", "theme"),
-            ("a", "add"),
             ("?", "help"),
         ]
     };

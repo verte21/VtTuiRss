@@ -1,6 +1,6 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tokio::sync::mpsc::UnboundedSender;
-use vt_rss_core::domain::ReaderTheme;
+use vt_rss_core::domain::{DefaultOpenMode, ReaderTheme};
 
 use crate::app::{AddFeedField, AppState, ModalState, Pane};
 use crate::browser::OpenTarget;
@@ -70,6 +70,13 @@ pub fn handle_key_event(
                 .unwrap_or(0);
             app.modal = ModalState::ThemePicker { selected_idx };
         }
+        KeyCode::Char('M') => {
+            let selected_idx = DefaultOpenMode::ALL
+                .iter()
+                .position(|m| *m == app.default_open_mode)
+                .unwrap_or(0);
+            app.modal = ModalState::OpenModePicker { selected_idx };
+        }
         KeyCode::Char('c') => {
             app.attach_agent_to_opened_page(cmd_tx);
         }
@@ -101,25 +108,13 @@ pub fn handle_key_event(
             }
         }
         KeyCode::Char('t') => {
-            if app.has_terminal_browser {
-                app.open_selected_article(cmd_tx, false, Some(OpenTarget::NewBrowserTab));
-            } else {
-                app.open_selected_article(cmd_tx, true, None);
-            }
+            app.open_selected_with_default_mode(cmd_tx, OpenTarget::NewBrowserTab);
         }
         KeyCode::Char('p') => {
-            if app.has_terminal_browser {
-                app.open_selected_article(cmd_tx, false, Some(OpenTarget::FloatingPopup));
-            } else {
-                app.open_selected_article(cmd_tx, true, None);
-            }
+            app.open_selected_with_default_mode(cmd_tx, OpenTarget::FloatingPopup);
         }
         KeyCode::Char('w') => {
-            if app.has_terminal_browser {
-                app.open_selected_article(cmd_tx, false, Some(OpenTarget::NewRexWindow));
-            } else {
-                app.open_selected_article(cmd_tx, true, None);
-            }
+            app.open_selected_with_default_mode(cmd_tx, OpenTarget::NewRexWindow);
         }
         KeyCode::Char('b') => {
             app.open_selected_live_in_browser(cmd_tx, OpenTarget::Split);
@@ -168,15 +163,11 @@ pub fn handle_key_event(
                 app.active_pane = Pane::Articles;
             }
             Pane::Articles => {
-                if app.has_terminal_browser {
-                    app.open_selected_article(cmd_tx, false, Some(OpenTarget::Split));
-                } else {
-                    app.open_selected_article(cmd_tx, true, None);
-                }
+                app.open_selected_with_default_mode(cmd_tx, OpenTarget::Split);
             }
             Pane::Reader => {
                 if app.has_terminal_browser {
-                    app.open_selected_article(cmd_tx, false, Some(OpenTarget::Split));
+                    app.open_selected_with_default_mode(cmd_tx, OpenTarget::Split);
                 } else {
                     app.reader_fullscreen = !app.reader_fullscreen;
                     app.needs_terminal_clear = true;
@@ -569,6 +560,32 @@ fn handle_modal_key(
                 if let Some(agent) = app.detected_agents.get(idx).cloned() {
                     app.modal = ModalState::None;
                     app.set_preferred_agent(agent, cmd_tx);
+                }
+            }
+            _ => {}
+        },
+        ModalState::OpenModePicker { mut selected_idx } => match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                app.modal = ModalState::None;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                selected_idx = (selected_idx + 1).min(DefaultOpenMode::ALL.len() - 1);
+                app.modal = ModalState::OpenModePicker { selected_idx };
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                selected_idx = selected_idx.saturating_sub(1);
+                app.modal = ModalState::OpenModePicker { selected_idx };
+            }
+            KeyCode::Enter => {
+                let mode = DefaultOpenMode::ALL[selected_idx];
+                app.modal = ModalState::None;
+                app.set_default_open_mode(mode);
+            }
+            KeyCode::Char(ch @ '1'..='3') => {
+                let idx = (ch as usize) - ('1' as usize);
+                if let Some(&mode) = DefaultOpenMode::ALL.get(idx) {
+                    app.modal = ModalState::None;
+                    app.set_default_open_mode(mode);
                 }
             }
             _ => {}

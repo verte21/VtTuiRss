@@ -25,14 +25,12 @@ cargo run --release -p vt-rss-tui -- export subscriptions.opml --format opml
 | :--- | :--- |
 | `h` / `l` / `Tab` | Switch pane (`Feeds` \| `Articles` \| `Reader`) |
 | `j` / `k` / `Ctrl+d` / `Ctrl+u` | Move selection / scroll Reader Mode |
-| `Enter` | Reader Mode in side-by-side `terminal-browser` split (reuses active tab) |
-| `t` | Reader Mode in a **new `terminal-browser` tab** |
-| `p` | Reader Mode in a **floating Rex popup window** |
-| `w` | Reader Mode in a **new Rex window (tab)** |
-| `b` / `B` / `P` | Live webpage in split / new browser tab / floating Rex popup |
-| `c` / `C` | **Ask AI Agent** — attaches full article Markdown in a floating Rex window (auto-detects `agy`, `opencode`, `opencode2`, `claude`, `codex`, `gemini`, `aider`) / open Agent Picker |
+| `Enter` / `t` / `p` / `w` | Open article (using your **Default Open Mode**) in split / new browser tab / floating Rex popup / new Rex window |
+| `M` | **Default Open Mode Picker** (`Reader Mode`, `Full Page`, `Text Only` — persisted to SQLite) |
+| `b` / `B` / `P` | Override: live webpage in split / new browser tab / floating Rex popup |
+| `c` / `C` | **Ask AI Agent** — launches your default agent in a floating Rex window with the opened article URL / pick default agent |
 | `T` | **Theme Picker** (`Midnight`, `Catppuccin Mocha`, `Gruvbox Dark`, `Tokyo Night`, `Sepia Paper`, `Clean Light` — syncs TUI + Reader Mode) |
-| `z` | Toggle built-in Full-Screen TUI Reader Mode (~88-col centered) |
+| `z` | Override: built-in Full-Screen TUI text reader (~88-col centered) |
 | `f` | Follow numbered link `[1]`, `[2]` inside Reader Mode |
 | `H` / `L` / `Backspace` | Browser Back / Forward across followed links |
 | `o` | Open current URL in default OS browser |

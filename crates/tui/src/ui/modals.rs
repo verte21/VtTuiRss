@@ -3,7 +3,7 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap};
-use vt_rss_core::domain::ReaderTheme;
+use vt_rss_core::domain::{DefaultOpenMode, ReaderTheme};
 
 use crate::app::{AddFeedField, AppState, ModalState};
 use crate::ui::palette::UiPalette;
@@ -288,29 +288,87 @@ pub fn render_modal(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rect
             );
         }
 
+        ModalState::OpenModePicker { selected_idx } => {
+            let popup = centered_rect(76, 12, area);
+            frame.render_widget(Clear, popup);
+
+            let mut lines = vec![
+                Line::from(Span::styled(
+                    "Default opening mode for Enter / t / p / w (j/k + Enter, or press 1-3):",
+                    Style::default().fg(p.text_muted),
+                )),
+                Line::default(),
+            ];
+
+            for (idx, mode) in DefaultOpenMode::ALL.iter().enumerate() {
+                let is_selected = idx == *selected_idx;
+                let is_active = *mode == app.default_open_mode;
+                let marker = if is_selected { "▎" } else { " " };
+                let check = if is_active { " ✓" } else { "" };
+                let bg = if is_selected {
+                    p.selection_bg
+                } else {
+                    p.surface
+                };
+
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("{marker} {} ", idx + 1),
+                        Style::default().fg(p.warn).bg(bg).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{:<14}", mode.label()),
+                        Style::default()
+                            .fg(p.text)
+                            .bg(bg)
+                            .add_modifier(if is_selected {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            }),
+                    ),
+                    Span::styled(
+                        format!("{}{check}", mode.description()),
+                        Style::default()
+                            .fg(if is_selected { p.accent } else { p.text_dim })
+                            .bg(bg),
+                    ),
+                ]));
+            }
+
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled(
+                "Persisted to SQLite  ·  Override anytime with b (live) or z (TUI text)  ·  Esc cancel",
+                Style::default().fg(p.text_dim),
+            )));
+
+            frame.render_widget(
+                Paragraph::new(lines).block(modal_block(" ▸ Default Open Mode ", p.accent, p)),
+                popup,
+            );
+        }
+
         ModalState::Help => {
-            let popup = centered_rect(76, 25, area);
+            let popup = centered_rect(76, 26, area);
             frame.render_widget(Clear, popup);
 
             let lines = vec![
                 help_row("h / l / Tab", "Switch active pane (Feeds | Articles)", p),
                 help_row("j / k / Ctrl+d / Ctrl+u", "Move selection or scroll TUI Reader", p),
                 help_row("g / G", "Jump to top / bottom", p),
-                help_row("Enter", "Reader Mode in side-by-side split (reuses tab)", p),
-                help_row("t", "Reader Mode in a new browser tab", p),
-                help_row("p", "Reader Mode in a floating Rex popup window", p),
-                help_row("w", "Reader Mode in a new Rex window (tab)", p),
-                help_row("b / B / P", "Live webpage in split / new tab / floating popup", p),
-                help_row("c / C", "Attach AI agent to article / pick installed agent", p),
+                help_row("Enter / t / p / w", "Open (default mode) in split / tab / popup / window", p),
+                help_row("M", "Set default open mode (Reader / Full Page / Text Only)", p),
+                help_row("b / B / P", "Override: Live webpage in split / new tab / popup", p),
+                help_row("z", "Override: Built-in Full-Screen TUI text reader", p),
+                help_row("c / C", "Attach AI agent to opened page / pick default agent", p),
                 help_row("T", "Theme Picker (syncs TUI + Reader Mode)", p),
-                help_row("z", "Toggle built-in Full-Screen TUI Reader Mode", p),
                 help_row("f / H / L", "Follow link / Back / Forward in TUI Reader", p),
                 help_row("o", "Open current URL in default OS browser", p),
                 help_row("a / d", "Add feed (auto-discovery) / delete selected feed", p),
                 help_row("r / R / Ctrl+r", "Refresh feed / refresh all / force-reload article", p),
                 help_row("m / A / s", "Toggle read / mark feed read / star article", p),
                 help_row("/ / e", "Full-text search (FTS5) / export feeds.toml", p),
-                help_row("q / Esc", "Exit modal / TUI Reader or quit", p),
+                help_row("q / Esc", "Exit modal / popup / TUI Reader or quit", p),
             ];
 
             frame.render_widget(
