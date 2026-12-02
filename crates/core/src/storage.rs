@@ -514,6 +514,7 @@ mod tests {
             title: "Announcing Rust 1.100".into(),
             byline: Some("Rust Team".into()),
             site_name: Some("Rust Blog".into()),
+            clean_html: Some("<p>Hello</p>".into()),
             blocks: vec![ReaderBlock::Paragraph(vec![InlineSpan::Plain("Hello".into())])],
             links: vec![],
             fetched_at: Utc::now(),

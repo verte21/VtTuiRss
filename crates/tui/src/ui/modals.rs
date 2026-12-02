@@ -162,11 +162,13 @@ pub fn render_modal(frame: &mut Frame, app: &AppState, area: Rect) {
 
             let lines = vec![
                 help_row("h / l / Tab", "Switch active pane (Feeds | Articles | Reader)"),
-                help_row("j / k / Ctrl+d / Ctrl+u", "Move selection or scroll Reader Mode"),
+                help_row("j / k / Ctrl+d / Ctrl+u", "Move selection or scroll TUI Reader"),
                 help_row("g / G", "Jump to top / bottom"),
-                help_row("Enter / z", "Open / toggle Full-Screen Reader Mode"),
-                help_row("f", "Follow numbered link [1] inside Reader Mode"),
-                help_row("H / L (or Backspace)", "Browser Back / Forward in Reader history"),
+                help_row("Enter", "Open clean Reader Mode HTML in terminal-browser"),
+                help_row("b", "Open full live webpage in terminal-browser"),
+                help_row("z", "Toggle built-in Full-Screen TUI Reader Mode"),
+                help_row("f", "Follow numbered link [1] inside TUI Reader"),
+                help_row("H / L (or Backspace)", "Browser Back / Forward in TUI Reader history"),
                 help_row("o", "Open current URL in default OS browser"),
                 help_row("a", "Add feed (URL or blog homepage auto-discovery)"),
                 help_row("d", "Delete selected feed (in Feeds pane)"),
@@ -175,7 +177,7 @@ pub fn render_modal(frame: &mut Frame, app: &AppState, area: Rect) {
                 help_row("s", "Star / bookmark article"),
                 help_row("/", "Full-text search (SQLite FTS5)"),
                 help_row("e", "Export feeds to feeds.toml"),
-                help_row("q / Esc", "Exit Reader Mode or quit"),
+                help_row("q / Esc", "Exit TUI Reader Mode or quit"),
             ];
 
             frame.render_widget(

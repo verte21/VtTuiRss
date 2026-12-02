@@ -115,6 +115,8 @@ pub struct ReaderDocument {
     pub title: String,
     pub byline: Option<String>,
     pub site_name: Option<String>,
+    #[serde(default)]
+    pub clean_html: Option<String>,
     pub blocks: Vec<ReaderBlock>,
     pub links: Vec<LinkRef>,
     pub fetched_at: DateTime<Utc>,

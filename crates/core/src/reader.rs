@@ -1,5 +1,9 @@
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+
 use chrono::Utc;
-use dom_smoothie::Readability;
+use dom_smoothie::{Config as ReadabilityConfig, Readability};
 use ego_tree::NodeRef;
 use reqwest::Client;
 use reqwest::header::USER_AGENT;
@@ -37,15 +41,20 @@ impl ArticleReader {
 }
 
 pub fn extract_reader_document(page_url: &str, html: &str) -> CoreResult<ReaderDocument> {
-    let mut readability = Readability::new(html, Some(page_url), None)
+    let config = ReadabilityConfig {
+        keep_classes: true,
+        ..Default::default()
+    };
+    let mut readability = Readability::new(html, Some(page_url), Some(config))
         .map_err(|err| CoreError::ReaderExtraction(err.to_string()))?;
 
     let article = readability
         .parse()
         .map_err(|err| CoreError::ReaderExtraction(err.to_string()))?;
 
+    let clean_html = article.content.to_string();
     let base_url = Url::parse(page_url).ok();
-    let (blocks, links) = html_to_blocks(&article.content, base_url.as_ref());
+    let (blocks, links) = html_to_blocks(&clean_html, base_url.as_ref());
 
     Ok(ReaderDocument {
         url: page_url.to_string(),
@@ -56,6 +65,7 @@ pub fn extract_reader_document(page_url: &str, html: &str) -> CoreResult<ReaderD
         },
         byline: article.byline.filter(|b| !b.trim().is_empty()),
         site_name: article.site_name.filter(|s| !s.trim().is_empty()),
+        clean_html: Some(clean_html),
         blocks,
         links,
         fetched_at: Utc::now(),
@@ -77,10 +87,183 @@ pub fn document_from_fallback_html(
         title: title.to_string(),
         byline,
         site_name,
+        clean_html: Some(html.to_string()),
         blocks,
         links,
         fetched_at: Utc::now(),
     }
+}
+
+pub fn write_reader_html_file(cache_dir: &Path, doc: &ReaderDocument) -> CoreResult<PathBuf> {
+    std::fs::create_dir_all(cache_dir)?;
+    let mut hasher = DefaultHasher::new();
+    doc.url.hash(&mut hasher);
+    let filename = format!("article-{:016x}.html", hasher.finish());
+    let path = cache_dir.join(filename);
+    std::fs::write(&path, render_reader_html(doc))?;
+    Ok(path)
+}
+
+pub fn render_reader_html(doc: &ReaderDocument) -> String {
+    let escaped_title = escape_html(&doc.title);
+    let escaped_url = escape_html(&doc.url);
+
+    let mut meta_parts = Vec::new();
+    if let Some(site) = &doc.site_name {
+        meta_parts.push(escape_html(site));
+    }
+    if let Some(byline) = &doc.byline {
+        meta_parts.push(escape_html(byline));
+    }
+    let meta_html = if meta_parts.is_empty() {
+        String::new()
+    } else {
+        format!("<div class=\"meta\">{}</div>", meta_parts.join(" &middot; "))
+    };
+
+    let body_html = doc
+        .clean_html
+        .as_deref()
+        .filter(|h| !h.trim().is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("<p>{}</p>", escape_html(&doc.plain_text())));
+
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<base href="{escaped_url}" />
+<title>{escaped_title}</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0;
+    padding: 2.2rem 1.5rem 5rem;
+    background: #111318;
+    color: #e4e7ee;
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    font-size: 18px;
+    line-height: 1.72;
+    -webkit-font-smoothing: antialiased;
+  }}
+  main {{
+    max-width: 72ch;
+    margin: 0 auto;
+  }}
+  header.reader-header {{
+    border-bottom: 1px solid #262b36;
+    padding-bottom: 1.2rem;
+    margin-bottom: 2rem;
+  }}
+  header.reader-header h1 {{
+    margin: 0 0 0.6rem;
+    font-size: 2rem;
+    line-height: 1.25;
+    color: #f6f8fc;
+    letter-spacing: -0.02em;
+  }}
+  .meta {{
+    color: #8b95a7;
+    font-size: 0.92rem;
+    margin-bottom: 0.7rem;
+  }}
+  .source-link {{
+    display: inline-block;
+    font-size: 0.85rem;
+    color: #67e8f9;
+    text-decoration: none;
+    border: 1px solid #23424d;
+    background: #142229;
+    padding: 0.25rem 0.65rem;
+    border-radius: 6px;
+  }}
+  .source-link:hover {{ background: #1a303a; }}
+  article h1, article h2, article h3, article h4 {{
+    color: #f3f6fb;
+    line-height: 1.3;
+    margin-top: 2rem;
+    margin-bottom: 0.7rem;
+  }}
+  article a {{ color: #67e8f9; text-decoration-color: #2c5b66; text-underline-offset: 3px; }}
+  article a:hover {{ text-decoration-color: #67e8f9; }}
+  article img, article video, article figure {{
+    max-width: 100%;
+    height: auto;
+    border-radius: 8px;
+  }}
+  article figure {{ margin: 1.5rem 0; }}
+  article figcaption {{ color: #8b95a7; font-size: 0.88rem; margin-top: 0.4rem; }}
+  article blockquote {{
+    margin: 1.4rem 0;
+    padding: 0.4rem 1.1rem;
+    border-left: 3px solid #38bdf8;
+    color: #b7c0d0;
+    background: #171b22;
+    border-radius: 0 6px 6px 0;
+  }}
+  article pre {{
+    overflow-x: auto;
+    padding: 1rem 1.2rem;
+    background: #181c24;
+    border: 1px solid #262c38;
+    border-radius: 8px;
+    font-size: 0.88rem;
+    line-height: 1.55;
+  }}
+  article code {{
+    font-family: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
+    background: #1b202a;
+    padding: 0.12rem 0.35rem;
+    border-radius: 4px;
+    font-size: 0.9em;
+    color: #a7f3d0;
+  }}
+  article pre code {{
+    background: transparent;
+    padding: 0;
+    color: #d8dee9;
+  }}
+  article table {{
+    width: 100%;
+    border-collapse: collapse;
+    margin: 1.5rem 0;
+    font-size: 0.92rem;
+  }}
+  article th, article td {{
+    border: 1px solid #282f3c;
+    padding: 0.55rem 0.75rem;
+    text-align: left;
+  }}
+  article th {{ background: #181c24; }}
+  article hr {{ border: 0; border-top: 1px solid #262b36; margin: 2rem 0; }}
+</style>
+</head>
+<body>
+  <main>
+    <header class="reader-header">
+      <h1>{escaped_title}</h1>
+      {meta_html}
+      <a class="source-link" href="{escaped_url}">Open Original Page &nearr;</a>
+    </header>
+    <article>
+      {body_html}
+    </article>
+  </main>
+</body>
+</html>
+"#
+    )
+}
+
+fn escape_html(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 struct DomWalker<'a> {
@@ -316,23 +499,30 @@ fn html_to_blocks(html: &str, base_url: Option<&Url>) -> (Vec<ReaderBlock>, Vec<
 }
 
 fn extract_code_block(pre_node: NodeRef<'_, Node>) -> (Option<String>, String) {
-    let mut language = None;
+    let pre_lang = pre_node
+        .value()
+        .as_element()
+        .and_then(|el| el.attr("class"))
+        .and_then(extract_language_from_class);
+
     for child in pre_node.children() {
         if let Some(el) = child.value().as_element()
             && el.name().eq_ignore_ascii_case("code")
         {
-            if let Some(class) = el.attr("class") {
-                language = class.split_whitespace().find_map(|token| {
-                    token
-                        .strip_prefix("language-")
-                        .or_else(|| token.strip_prefix("lang-"))
-                        .map(ToString::to_string)
-                });
-            }
-            return (language, collect_plain_text(child));
+            let code_lang = el.attr("class").and_then(extract_language_from_class);
+            return (code_lang.or(pre_lang), collect_plain_text(child));
         }
     }
-    (language, collect_plain_text(pre_node))
+    (pre_lang, collect_plain_text(pre_node))
+}
+
+fn extract_language_from_class(class: &str) -> Option<String> {
+    class.split_whitespace().find_map(|token| {
+        token
+            .strip_prefix("language-")
+            .or_else(|| token.strip_prefix("lang-"))
+            .map(ToString::to_string)
+    })
 }
 
 fn collect_plain_text(node: NodeRef<'_, Node>) -> String {
@@ -441,5 +631,9 @@ mod tests {
             b,
             ReaderBlock::Image { url, alt } if url == "https://example.org/hero.png" && alt == "Architecture diagram"
         )));
+
+        let rendered = super::render_reader_html(&doc);
+        assert!(rendered.contains("<base href=\"https://example.org/post\" />"));
+        assert!(rendered.contains("Fast Terminal Reading"));
     }
 }

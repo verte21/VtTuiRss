@@ -25,7 +25,9 @@ cargo run --release -p vt-rss-tui -- export subscriptions.opml --format opml
 | :--- | :--- |
 | `h` / `l` / `Tab` | Switch pane (`Feeds` \| `Articles` \| `Reader`) |
 | `j` / `k` / `Ctrl+d` / `Ctrl+u` | Move selection / scroll Reader Mode |
-| `Enter` / `z` | Open / toggle Full-Screen Reader Mode (~88-col centered) |
+| `Enter` | Open clean Reader Mode HTML inside `terminal-browser` split pane (falls back to Full-Screen TUI Reader if unavailable) |
+| `b` | Open full live webpage inside `terminal-browser` split pane |
+| `z` | Toggle built-in Full-Screen TUI Reader Mode (~88-col centered) |
 | `f` | Follow numbered link `[1]`, `[2]` inside Reader Mode |
 | `H` / `L` / `Backspace` | Browser Back / Forward across followed links |
 | `o` | Open current URL in default OS browser |

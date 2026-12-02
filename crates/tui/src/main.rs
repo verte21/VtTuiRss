@@ -1,5 +1,7 @@
 mod app;
+mod browser;
 mod keymap;
+mod reader_server;
 mod ui;
 mod worker;
 
@@ -15,7 +17,6 @@ use crossterm::terminal::{
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui_image::picker::Picker;
 use tokio::sync::mpsc;
 use vt_rss_core::export::{
     export_feeds_opml, export_feeds_toml, parse_feeds_opml, parse_feeds_toml, write_text_file,
@@ -25,6 +26,7 @@ use vt_rss_core::{default_data_dir, default_db_path};
 
 use crate::app::AppState;
 use crate::keymap::handle_key_event;
+use crate::reader_server::LocalReaderServer;
 use crate::worker::spawn_worker;
 
 #[derive(Parser)]
@@ -73,19 +75,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let picker = Picker::from_query_stdio().ok();
+    let has_terminal_browser = browser::TerminalBrowser::detect().is_some();
+    let reader_server = if has_terminal_browser {
+        LocalReaderServer::start().await.ok()
+    } else {
+        None
+    };
+
     let repo = FeedRepository::open(&db_path)?;
-    let mut app = AppState::new(repo, data_dir, picker)?;
+    let mut app = AppState::new(repo, data_dir, has_terminal_browser)?;
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
-    spawn_worker(db_path, cmd_rx, event_tx);
+    spawn_worker(db_path, reader_server, cmd_rx, event_tx);
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
+    terminal.clear()?;
 
     let run_result = run_event_loop(&mut terminal, &mut app, &cmd_tx, &mut event_rx).await;
 
@@ -105,16 +114,26 @@ async fn run_event_loop(
 ) -> io::Result<()> {
     while !app.should_quit {
         while let Ok(worker_event) = event_rx.try_recv() {
-            app.handle_worker_event(worker_event, cmd_tx);
+            app.handle_worker_event(worker_event);
+        }
+
+        if app.needs_terminal_clear {
+            terminal.clear()?;
+            app.needs_terminal_clear = false;
         }
 
         terminal.draw(|frame| ui::render(frame, app))?;
 
-        if event::poll(Duration::from_millis(40))?
-            && let Event::Key(key) = event::read()?
-            && key.kind == KeyEventKind::Press
-        {
-            handle_key_event(app, key, cmd_tx);
+        if event::poll(Duration::from_millis(40))? {
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    handle_key_event(app, key, cmd_tx);
+                }
+                Event::Resize(_, _) => {
+                    app.needs_terminal_clear = true;
+                }
+                _ => {}
+            }
         }
     }
     Ok(())

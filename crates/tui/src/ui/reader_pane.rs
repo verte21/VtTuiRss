@@ -5,7 +5,6 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
-use ratatui_image::StatefulImage;
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{Theme, ThemeSet};
 use syntect::parsing::SyntaxSet;
@@ -16,7 +15,7 @@ use crate::app::{AppState, Pane};
 static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
 static THEME_SET: OnceLock<ThemeSet> = OnceLock::new();
 
-pub fn render(frame: &mut Frame, app: &mut AppState, area: Rect, fullscreen: bool) {
+pub fn render(frame: &mut Frame, app: &AppState, area: Rect, fullscreen: bool) {
     let is_focused = app.active_pane == Pane::Reader || fullscreen;
     let border_style = if is_focused {
         Style::default().fg(Color::Cyan)
@@ -31,10 +30,10 @@ pub fn render(frame: &mut Frame, app: &mut AppState, area: Rect, fullscreen: boo
             if fullscreen {
                 format!(" {} ", doc.url)
             } else {
-                " Reader Mode ".to_string()
+                " Reader Preview ".to_string()
             }
         })
-        .unwrap_or_else(|| " Reader Mode ".to_string());
+        .unwrap_or_else(|| " Reader Preview ".to_string());
 
     let outer = Block::default()
         .title(block_title)
@@ -43,11 +42,11 @@ pub fn render(frame: &mut Frame, app: &mut AppState, area: Rect, fullscreen: boo
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
 
-    let Some(doc) = app.active_document.clone() else {
+    let Some(doc) = app.active_document.as_ref() else {
         let placeholder = if app.is_loading {
             "Fetching article in Reader Mode..."
         } else {
-            "Select an article and press Enter to open Reader Mode.\nPress 'a' to add your first RSS/Atom feed."
+            "Select an article:\n  Enter → Reader Mode in terminal-browser\n  b     → Live webpage in terminal-browser\n  z     → Full-Screen TUI Reader\n  a     → Add RSS/Atom feed"
         };
         frame.render_widget(
             Paragraph::new(placeholder)
@@ -72,38 +71,16 @@ pub fn render(frame: &mut Frame, app: &mut AppState, area: Rect, fullscreen: boo
         inner
     };
 
-    let first_image_url = doc.image_urls().into_iter().next();
-    let show_hero_image = app.reader_scroll == 0
-        && content_area.height >= 24
-        && first_image_url
-            .as_ref()
-            .is_some_and(|url| app.image_protocols.contains_key(url));
-
-    let text_area = if show_hero_image {
-        let split = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(12), Constraint::Min(6)])
-            .split(content_area);
-
-        if let Some(url) = &first_image_url
-            && let Some(protocol) = app.image_protocols.get_mut(url)
-        {
-            frame.render_stateful_widget(StatefulImage::default(), split[0], protocol);
-        }
-        split[1]
-    } else {
-        content_area
-    };
-
-    let lines = build_document_lines(&doc);
+    let rule_width = (content_area.width as usize).clamp(20, 72);
+    let lines = build_document_lines(doc, rule_width);
     let paragraph = Paragraph::new(lines)
         .wrap(Wrap { trim: false })
         .scroll((app.reader_scroll, 0));
 
-    frame.render_widget(paragraph, text_area);
+    frame.render_widget(paragraph, content_area);
 }
 
-fn build_document_lines(doc: &ReaderDocument) -> Vec<Line<'static>> {
+fn build_document_lines(doc: &ReaderDocument, rule_width: usize) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
 
     lines.push(Line::from(Span::styled(
@@ -127,7 +104,7 @@ fn build_document_lines(doc: &ReaderDocument) -> Vec<Line<'static>> {
         )));
     }
     lines.push(Line::from(Span::styled(
-        "─".repeat(60),
+        "─".repeat(rule_width),
         Style::default().fg(Color::DarkGray),
     )));
     lines.push(Line::default());
@@ -179,14 +156,14 @@ fn build_document_lines(doc: &ReaderDocument) -> Vec<Line<'static>> {
             ReaderBlock::Image { alt, url } => {
                 let label = if alt.is_empty() { url } else { alt };
                 lines.push(Line::from(Span::styled(
-                    format!("[Image: {label}]"),
+                    format!("[Image: {label} — press Enter to view in terminal-browser]"),
                     Style::default().fg(Color::Magenta),
                 )));
                 lines.push(Line::default());
             }
             ReaderBlock::HorizontalRule => {
                 lines.push(Line::from(Span::styled(
-                    "────────────────────────────────────────",
+                    "─".repeat(rule_width),
                     Style::default().fg(Color::DarkGray),
                 )));
                 lines.push(Line::default());
@@ -196,11 +173,11 @@ fn build_document_lines(doc: &ReaderDocument) -> Vec<Line<'static>> {
 
     if !doc.links.is_empty() {
         lines.push(Line::from(Span::styled(
-            "─".repeat(60),
+            "─".repeat(rule_width),
             Style::default().fg(Color::DarkGray),
         )));
         lines.push(Line::from(Span::styled(
-            "Links (press 'f' + number to open in Reader Mode):",
+            "Links (press 'f' + number to open in TUI Reader):",
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),

@@ -23,6 +23,7 @@ pub fn handle_key_event(
         KeyCode::Char('q') => {
             if app.reader_fullscreen {
                 app.reader_fullscreen = false;
+                app.needs_terminal_clear = true;
                 app.active_pane = Pane::Articles;
             } else {
                 app.should_quit = true;
@@ -31,10 +32,12 @@ pub fn handle_key_event(
         KeyCode::Esc => {
             if app.reader_fullscreen {
                 app.reader_fullscreen = false;
+                app.needs_terminal_clear = true;
                 app.active_pane = Pane::Articles;
             } else if app.active_search.is_some() {
                 app.active_search = None;
                 let _ = app.reload_articles();
+                app.preview_selected_article();
                 app.status_message = "Cleared search".to_string();
             }
         }
@@ -57,16 +60,20 @@ pub fn handle_key_event(
             app.export_toml_to_data_dir();
         }
         KeyCode::Char('z') => {
-            if app.active_document.is_some() {
-                app.reader_fullscreen = !app.reader_fullscreen;
-                app.active_pane = if app.reader_fullscreen {
-                    Pane::Reader
-                } else {
-                    Pane::Articles
-                };
+            if app.reader_fullscreen {
+                app.reader_fullscreen = false;
+                app.needs_terminal_clear = true;
+                app.active_pane = Pane::Articles;
             } else if app.selected_article().is_some() {
-                app.open_selected_article(cmd_tx, true);
+                app.open_selected_article(cmd_tx, true, false);
+            } else if app.active_document.is_some() {
+                app.reader_fullscreen = true;
+                app.needs_terminal_clear = true;
+                app.active_pane = Pane::Reader;
             }
+        }
+        KeyCode::Char('b') => {
+            app.open_selected_live_in_browser(cmd_tx);
         }
         KeyCode::Char('h') | KeyCode::Left => {
             if !app.reader_fullscreen {
@@ -95,29 +102,39 @@ pub fn handle_key_event(
                 };
             }
         }
-        KeyCode::Char('j') | KeyCode::Down => move_down(app, cmd_tx, 1),
-        KeyCode::Char('k') | KeyCode::Up => move_up(app, cmd_tx, 1),
+        KeyCode::Char('j') | KeyCode::Down => move_down(app, 1),
+        KeyCode::Char('k') | KeyCode::Up => move_up(app, 1),
         KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            move_down(app, cmd_tx, 12);
+            move_down(app, 12);
         }
         KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            move_up(app, cmd_tx, 12);
+            move_up(app, 12);
         }
-        KeyCode::PageDown => move_down(app, cmd_tx, 16),
-        KeyCode::PageUp => move_up(app, cmd_tx, 16),
-        KeyCode::Char('g') => jump_top(app, cmd_tx),
-        KeyCode::Char('G') => jump_bottom(app, cmd_tx),
+        KeyCode::PageDown => move_down(app, 16),
+        KeyCode::PageUp => move_up(app, 16),
+        KeyCode::Char('g') => jump_top(app),
+        KeyCode::Char('G') => jump_bottom(app),
         KeyCode::Enter => match app.active_pane {
             Pane::Feeds => {
                 app.active_search = None;
                 let _ = app.reload_articles();
+                app.preview_selected_article();
                 app.active_pane = Pane::Articles;
             }
             Pane::Articles => {
-                app.open_selected_article(cmd_tx, true);
+                if app.has_terminal_browser {
+                    app.open_selected_article(cmd_tx, false, true);
+                } else {
+                    app.open_selected_article(cmd_tx, true, false);
+                }
             }
             Pane::Reader => {
-                app.reader_fullscreen = !app.reader_fullscreen;
+                if app.has_terminal_browser {
+                    app.open_selected_article(cmd_tx, false, true);
+                } else {
+                    app.reader_fullscreen = !app.reader_fullscreen;
+                    app.needs_terminal_clear = true;
+                }
             }
         },
         KeyCode::Char('f') => {
@@ -221,7 +238,7 @@ pub fn handle_key_event(
     }
 }
 
-fn move_down(app: &mut AppState, cmd_tx: &UnboundedSender<WorkerCommand>, step: usize) {
+fn move_down(app: &mut AppState, step: usize) {
     match app.active_pane {
         Pane::Feeds => {
             if !app.sidebar_items.is_empty() {
@@ -229,13 +246,14 @@ fn move_down(app: &mut AppState, cmd_tx: &UnboundedSender<WorkerCommand>, step: 
                     (app.selected_sidebar_idx + step).min(app.sidebar_items.len() - 1);
                 app.active_search = None;
                 let _ = app.reload_articles();
+                app.preview_selected_article();
             }
         }
         Pane::Articles => {
             if !app.articles.is_empty() {
                 app.selected_article_idx =
                     (app.selected_article_idx + step).min(app.articles.len() - 1);
-                app.open_selected_article(cmd_tx, false);
+                app.preview_selected_article();
             }
         }
         Pane::Reader => {
@@ -244,19 +262,20 @@ fn move_down(app: &mut AppState, cmd_tx: &UnboundedSender<WorkerCommand>, step: 
     }
 }
 
-fn move_up(app: &mut AppState, cmd_tx: &UnboundedSender<WorkerCommand>, step: usize) {
+fn move_up(app: &mut AppState, step: usize) {
     match app.active_pane {
         Pane::Feeds => {
             if !app.sidebar_items.is_empty() {
                 app.selected_sidebar_idx = app.selected_sidebar_idx.saturating_sub(step);
                 app.active_search = None;
                 let _ = app.reload_articles();
+                app.preview_selected_article();
             }
         }
         Pane::Articles => {
             if !app.articles.is_empty() {
                 app.selected_article_idx = app.selected_article_idx.saturating_sub(step);
-                app.open_selected_article(cmd_tx, false);
+                app.preview_selected_article();
             }
         }
         Pane::Reader => {
@@ -265,18 +284,17 @@ fn move_up(app: &mut AppState, cmd_tx: &UnboundedSender<WorkerCommand>, step: us
     }
 }
 
-fn jump_top(app: &mut AppState, cmd_tx: &UnboundedSender<WorkerCommand>) {
+fn jump_top(app: &mut AppState) {
     match app.active_pane {
         Pane::Feeds => {
             app.selected_sidebar_idx = 0;
             app.active_search = None;
             let _ = app.reload_articles();
+            app.preview_selected_article();
         }
         Pane::Articles => {
             app.selected_article_idx = 0;
-            if !app.articles.is_empty() {
-                app.open_selected_article(cmd_tx, false);
-            }
+            app.preview_selected_article();
         }
         Pane::Reader => {
             app.reader_scroll = 0;
@@ -284,19 +302,20 @@ fn jump_top(app: &mut AppState, cmd_tx: &UnboundedSender<WorkerCommand>) {
     }
 }
 
-fn jump_bottom(app: &mut AppState, cmd_tx: &UnboundedSender<WorkerCommand>) {
+fn jump_bottom(app: &mut AppState) {
     match app.active_pane {
         Pane::Feeds => {
             if !app.sidebar_items.is_empty() {
                 app.selected_sidebar_idx = app.sidebar_items.len() - 1;
                 app.active_search = None;
                 let _ = app.reload_articles();
+                app.preview_selected_article();
             }
         }
         Pane::Articles => {
             if !app.articles.is_empty() {
                 app.selected_article_idx = app.articles.len() - 1;
-                app.open_selected_article(cmd_tx, false);
+                app.preview_selected_article();
             }
         }
         Pane::Reader => {

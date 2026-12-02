@@ -1,13 +1,15 @@
 use std::path::PathBuf;
 
 use chrono::Utc;
-use image::DynamicImage;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinSet;
 use vt_rss_core::discovery::FeedFetcher;
 use vt_rss_core::domain::{Feed, ReaderDocument};
-use vt_rss_core::reader::{ArticleReader, document_from_fallback_html};
+use vt_rss_core::reader::{ArticleReader, document_from_fallback_html, render_reader_html};
 use vt_rss_core::storage::FeedRepository;
+
+use crate::browser::TerminalBrowser;
+use crate::reader_server::LocalReaderServer;
 
 #[derive(Debug)]
 pub enum WorkerCommand {
@@ -18,15 +20,18 @@ pub enum WorkerCommand {
     RefreshFeed(Feed),
     RefreshAll(Vec<Feed>),
     FetchReader {
+        request_id: u64,
         url: String,
         fallback_title: String,
         fallback_byline: Option<String>,
         fallback_site: Option<String>,
         fallback_html: Option<String>,
         bypass_cache: bool,
+        open_in_terminal_browser: bool,
     },
-    FetchImage {
+    OpenLiveInTerminalBrowser {
         url: String,
+        title: String,
     },
 }
 
@@ -44,16 +49,19 @@ pub enum WorkerEvent {
         total_inserted: usize,
         failed: usize,
     },
-    ReaderLoaded(Box<ReaderDocument>),
-    ImageLoaded {
-        url: String,
-        image: DynamicImage,
+    ReaderLoaded {
+        request_id: u64,
+        document: Box<ReaderDocument>,
+    },
+    BrowserOpened {
+        label: String,
     },
     Error(String),
 }
 
 pub fn spawn_worker(
     db_path: PathBuf,
+    reader_server: Option<LocalReaderServer>,
     mut cmd_rx: UnboundedReceiver<WorkerCommand>,
     event_tx: UnboundedSender<WorkerEvent>,
 ) {
@@ -63,6 +71,7 @@ pub fn spawn_worker(
             return;
         };
         let reader = ArticleReader::new(fetcher.client().clone());
+        let terminal_browser = TerminalBrowser::detect();
 
         while let Some(command) = cmd_rx.recv().await {
             match command {
@@ -160,85 +169,118 @@ pub fn spawn_worker(
                 }
 
                 WorkerCommand::FetchReader {
+                    request_id,
                     url,
                     fallback_title,
                     fallback_byline,
                     fallback_site,
                     fallback_html,
                     bypass_cache,
+                    open_in_terminal_browser,
                 } => {
                     let reader = reader.clone();
                     let db_path = db_path.clone();
+                    let browser = terminal_browser.clone();
+                    let server = reader_server.clone();
                     let tx = event_tx.clone();
                     tokio::spawn(async move {
-                        if !bypass_cache {
+                        let cached_doc = if !bypass_cache {
                             let cache_db = db_path.clone();
                             let cache_url = url.clone();
-                            if let Ok(Ok(Some(cached))) = tokio::task::spawn_blocking(move || {
+                            tokio::task::spawn_blocking(move || {
                                 let repo = FeedRepository::open(&cache_db)?;
                                 repo.load_reader_cache(&cache_url)
                             })
                             .await
-                            {
-                                let _ = tx.send(WorkerEvent::ReaderLoaded(Box::new(cached)));
-                                return;
-                            }
-                        }
+                            .ok()
+                            .and_then(|res| res.ok())
+                            .flatten()
+                            .filter(|doc| doc.clean_html.is_some())
+                        } else {
+                            None
+                        };
 
-                        let document = match reader.fetch_article(&url).await {
-                            Ok(doc) => doc,
-                            Err(err) => {
-                                if let Some(html) = fallback_html.filter(|h| !h.trim().is_empty()) {
-                                    document_from_fallback_html(
-                                        &url,
-                                        &fallback_title,
-                                        fallback_byline,
-                                        fallback_site,
-                                        &html,
-                                    )
-                                } else {
-                                    let _ = tx.send(WorkerEvent::Error(format!(
-                                        "Reader fetch failed: {err}"
-                                    )));
-                                    return;
-                                }
+                        let document = match cached_doc {
+                            Some(doc) => doc,
+                            None => {
+                                let fetched_doc = match reader.fetch_article(&url).await {
+                                    Ok(doc) => doc,
+                                    Err(err) => {
+                                        if let Some(html) =
+                                            fallback_html.filter(|h| !h.trim().is_empty())
+                                        {
+                                            document_from_fallback_html(
+                                                &url,
+                                                &fallback_title,
+                                                fallback_byline,
+                                                fallback_site,
+                                                &html,
+                                            )
+                                        } else {
+                                            let _ = tx.send(WorkerEvent::Error(format!(
+                                                "Reader fetch failed: {err}"
+                                            )));
+                                            return;
+                                        }
+                                    }
+                                };
+
+                                let to_cache = fetched_doc.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    if let Ok(repo) = FeedRepository::open(&db_path) {
+                                        let _ = repo.save_reader_cache(&to_cache);
+                                    }
+                                })
+                                .await;
+
+                                fetched_doc
                             }
                         };
 
-                        let to_cache = document.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            if let Ok(repo) = FeedRepository::open(&db_path) {
-                                let _ = repo.save_reader_cache(&to_cache);
+                        if open_in_terminal_browser
+                            && let Some(browser) = browser
+                            && let Some(server) = server
+                        {
+                            let html = render_reader_html(&document);
+                            let local_url = server.publish_html(&document.url, html);
+                            match browser.open_url(&local_url).await {
+                                Ok(()) => {
+                                    let _ = tx.send(WorkerEvent::BrowserOpened {
+                                        label: format!("Reader: {}", document.title),
+                                    });
+                                }
+                                Err(err) => {
+                                    let _ = tx.send(WorkerEvent::Error(err));
+                                }
                             }
-                        })
-                        .await;
+                        }
 
-                        let _ = tx.send(WorkerEvent::ReaderLoaded(Box::new(document)));
+                        let _ = tx.send(WorkerEvent::ReaderLoaded {
+                            request_id,
+                            document: Box::new(document),
+                        });
                     });
                 }
 
-                WorkerCommand::FetchImage { url } => {
-                    let client = fetcher.client().clone();
+                WorkerCommand::OpenLiveInTerminalBrowser { url, title } => {
+                    let browser = terminal_browser.clone();
                     let tx = event_tx.clone();
                     tokio::spawn(async move {
-                        let Ok(resp) = client.get(&url).send().await else {
+                        let Some(browser) = browser else {
+                            let _ = tx.send(WorkerEvent::Error(
+                                "terminal-browser not found on PATH".into(),
+                            ));
                             return;
                         };
-                        if !resp.status().is_success() {
-                            return;
-                        }
-                        let Ok(bytes) = resp.bytes().await else {
-                            return;
-                        };
-                        if bytes.len() > 8 * 1024 * 1024 {
-                            return;
-                        }
-                        let decoded = tokio::task::spawn_blocking(move || {
-                            image::load_from_memory(&bytes).ok()
-                        })
-                        .await;
-                        if let Ok(Some(image)) = decoded {
-                            let _ = tx.send(WorkerEvent::ImageLoaded { url, image });
+                        match browser.open_url(&url).await {
+                            Ok(()) => {
+                                let _ = tx.send(WorkerEvent::BrowserOpened {
+                                    label: format!("Live: {title}"),
+                                });
+                            }
+                            Err(err) => {
+                                let _ = tx.send(WorkerEvent::Error(err));
+                            }
                         }
                     });
                 }
