@@ -109,6 +109,72 @@ pub enum ReaderBlock {
     HorizontalRule,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ReaderTheme {
+    #[default]
+    Midnight,
+    Catppuccin,
+    Gruvbox,
+    TokyoNight,
+    Sepia,
+    Light,
+}
+
+impl ReaderTheme {
+    pub const ALL: [ReaderTheme; 6] = [
+        ReaderTheme::Midnight,
+        ReaderTheme::Catppuccin,
+        ReaderTheme::Gruvbox,
+        ReaderTheme::TokyoNight,
+        ReaderTheme::Sepia,
+        ReaderTheme::Light,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            ReaderTheme::Midnight => "midnight",
+            ReaderTheme::Catppuccin => "catppuccin",
+            ReaderTheme::Gruvbox => "gruvbox",
+            ReaderTheme::TokyoNight => "tokyo-night",
+            ReaderTheme::Sepia => "sepia",
+            ReaderTheme::Light => "light",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ReaderTheme::Midnight => "Midnight",
+            ReaderTheme::Catppuccin => "Catppuccin Mocha",
+            ReaderTheme::Gruvbox => "Gruvbox Dark",
+            ReaderTheme::TokyoNight => "Tokyo Night",
+            ReaderTheme::Sepia => "Sepia Paper",
+            ReaderTheme::Light => "Clean Light",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            ReaderTheme::Midnight => "Deep slate dark, cyan links, clean sans-serif",
+            ReaderTheme::Catppuccin => "Warm pastel dark, soft lavender & sky accents",
+            ReaderTheme::Gruvbox => "Retro warm charcoal, amber & aqua accents",
+            ReaderTheme::TokyoNight => "Cool indigo night, crisp blue & cyan accents",
+            ReaderTheme::Sepia => "Warm book paper with editorial serif typography",
+            ReaderTheme::Light => "High-contrast daylight white with deep blue links",
+        }
+    }
+
+    pub fn from_id(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "catppuccin" => ReaderTheme::Catppuccin,
+            "gruvbox" => ReaderTheme::Gruvbox,
+            "tokyo-night" => ReaderTheme::TokyoNight,
+            "sepia" => ReaderTheme::Sepia,
+            "light" => ReaderTheme::Light,
+            _ => ReaderTheme::Midnight,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReaderDocument {
     pub url: String,

@@ -4,11 +4,11 @@ use chrono::Utc;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinSet;
 use vt_rss_core::discovery::FeedFetcher;
-use vt_rss_core::domain::{Feed, ReaderDocument};
+use vt_rss_core::domain::{Feed, ReaderDocument, ReaderTheme};
 use vt_rss_core::reader::{ArticleReader, document_from_fallback_html, render_reader_html};
 use vt_rss_core::storage::FeedRepository;
 
-use crate::browser::TerminalBrowser;
+use crate::browser::{OpenTarget, TerminalBrowser};
 use crate::reader_server::LocalReaderServer;
 
 #[derive(Debug)]
@@ -27,11 +27,17 @@ pub enum WorkerCommand {
         fallback_site: Option<String>,
         fallback_html: Option<String>,
         bypass_cache: bool,
-        open_in_terminal_browser: bool,
+        browser_target: Option<OpenTarget>,
+        theme: ReaderTheme,
     },
     OpenLiveInTerminalBrowser {
         url: String,
         title: String,
+        target: OpenTarget,
+    },
+    ApplyThemeToActiveDocument {
+        document: Box<ReaderDocument>,
+        theme: ReaderTheme,
     },
 }
 
@@ -176,7 +182,8 @@ pub fn spawn_worker(
                     fallback_site,
                     fallback_html,
                     bypass_cache,
-                    open_in_terminal_browser,
+                    browser_target,
+                    theme,
                 } => {
                     let reader = reader.clone();
                     let db_path = db_path.clone();
@@ -237,16 +244,21 @@ pub fn spawn_worker(
                             }
                         };
 
-                        if open_in_terminal_browser
+                        if let Some(target) = browser_target
                             && let Some(browser) = browser
                             && let Some(server) = server
                         {
-                            let html = render_reader_html(&document);
+                            let html = render_reader_html(&document, theme);
                             let local_url = server.publish_html(&document.url, html);
-                            match browser.open_url(&local_url).await {
+                            match browser.open_url(&local_url, target, &document.title).await {
                                 Ok(()) => {
                                     let _ = tx.send(WorkerEvent::BrowserOpened {
-                                        label: format!("Reader: {}", document.title),
+                                        label: format!(
+                                            "Reader ({}, {}): {}",
+                                            target.label(),
+                                            theme.label(),
+                                            document.title
+                                        ),
                                     });
                                 }
                                 Err(err) => {
@@ -262,7 +274,7 @@ pub fn spawn_worker(
                     });
                 }
 
-                WorkerCommand::OpenLiveInTerminalBrowser { url, title } => {
+                WorkerCommand::OpenLiveInTerminalBrowser { url, title, target } => {
                     let browser = terminal_browser.clone();
                     let tx = event_tx.clone();
                     tokio::spawn(async move {
@@ -272,12 +284,36 @@ pub fn spawn_worker(
                             ));
                             return;
                         };
-                        match browser.open_url(&url).await {
+                        match browser.open_url(&url, target, &title).await {
                             Ok(()) => {
                                 let _ = tx.send(WorkerEvent::BrowserOpened {
-                                    label: format!("Live: {title}"),
+                                    label: format!("Live ({}): {title}", target.label()),
                                 });
                             }
+                            Err(err) => {
+                                let _ = tx.send(WorkerEvent::Error(err));
+                            }
+                        }
+                    });
+                }
+
+                WorkerCommand::ApplyThemeToActiveDocument { document, theme } => {
+                    let browser = terminal_browser.clone();
+                    let server = reader_server.clone();
+                    let tx = event_tx.clone();
+                    tokio::spawn(async move {
+                        let (Some(browser), Some(server)) = (browser, server) else {
+                            return;
+                        };
+                        let html = render_reader_html(&document, theme);
+                        let local_url = server.publish_html(&document.url, html);
+                        match browser.reload_current_tab_if_open(&local_url).await {
+                            Ok(true) => {
+                                let _ = tx.send(WorkerEvent::BrowserOpened {
+                                    label: format!("Theme applied: {}", theme.label()),
+                                });
+                            }
+                            Ok(false) => {}
                             Err(err) => {
                                 let _ = tx.send(WorkerEvent::Error(err));
                             }

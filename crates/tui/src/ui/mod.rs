@@ -52,6 +52,7 @@ fn render_top_bar(frame: &mut Frame, app: &AppState, area: Rect) {
         ""
     };
 
+    let theme_badge = format!("  [Theme: {}]", app.reader_theme.label());
     let line = Line::from(vec![
         Span::styled(
             " VtTuiRss ",
@@ -60,6 +61,7 @@ fn render_top_bar(frame: &mut Frame, app: &AppState, area: Rect) {
                 .bg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         ),
+        Span::styled(theme_badge, Style::default().fg(Color::DarkGray)),
         Span::styled(mode_badge, Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
         Span::styled(history_badge, Style::default().fg(Color::Green)),
         Span::styled(search_badge, Style::default().fg(Color::Magenta)),
@@ -78,26 +80,16 @@ fn render_body(frame: &mut Frame, app: &AppState, area: Rect) {
         return;
     }
 
-    if area.width >= 120 {
-        let panes = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Percentage(20),
-                Constraint::Percentage(30),
-                Constraint::Percentage(50),
-            ])
-            .split(area);
-        feeds_pane::render(frame, app, panes[0]);
-        articles_pane::render(frame, app, panes[1]);
-        reader_pane::render(frame, app, panes[2], false);
-    } else {
-        let panes = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(30), Constraint::Percentage(70)])
-            .split(area);
-        feeds_pane::render(frame, app, panes[0]);
-        articles_pane::render(frame, app, panes[1]);
-    }
+    let feeds_pct = if area.width >= 120 { 22 } else { 28 };
+    let panes = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(feeds_pct),
+            Constraint::Percentage(100 - feeds_pct),
+        ])
+        .split(area);
+    feeds_pane::render(frame, app, panes[0]);
+    articles_pane::render(frame, app, panes[1]);
 }
 
 fn render_status_bar(frame: &mut Frame, app: &AppState, area: Rect) {
@@ -108,10 +100,10 @@ fn render_status_bar(frame: &mut Frame, app: &AppState, area: Rect) {
             "j/k:scroll f:link H/L:hist Esc:exit ?:help"
         }
     } else if app.has_terminal_browser {
-        if area.width >= 110 {
-            "Enter:reader-browser  b:live-browser  z:tui-reader  a:add  r:refresh  /:search  ?:help  q:quit"
+        if area.width >= 112 {
+            "Enter:split  t:tab  p:popup  w:win  b:live  T:theme  z:tui  a:add  /:find  ?:help  q:quit"
         } else {
-            "Enter:reader b:live z:tui a:add /:find ?:help q:quit"
+            "Enter:split t:tab p:popup b:live T:theme ?:help"
         }
     } else if area.width >= 100 {
         "h/l:pane  j/k:move  Enter:reader  a:add  r:refresh  /:search  ?:help  q:quit"

@@ -40,15 +40,17 @@ pub fn render(frame: &mut Frame, app: &AppState, area: Rect) {
                 .published_at
                 .map(format_relative_age)
                 .unwrap_or_else(|| "   ".to_string());
+            let host = extract_host(&article.url);
+            let meta = match host {
+                Some(domain) => format!("{age} · {} · {domain}", article.feed_title),
+                None => format!("{age} · {}", article.feed_title),
+            };
 
             ListItem::new(vec![
                 Line::from(vec![unread_dot, star, Span::styled(&article.title, title_style)]),
                 Line::from(vec![
                     Span::raw("  "),
-                    Span::styled(
-                        format!("{age} · {}", article.feed_title),
-                        Style::default().fg(Color::DarkGray),
-                    ),
+                    Span::styled(meta, Style::default().fg(Color::DarkGray)),
                 ]),
             ])
         })
@@ -81,5 +83,18 @@ fn format_relative_age(dt: DateTime<Utc>) -> String {
         format!("{}h", secs / 3600)
     } else {
         format!("{}d", secs / 86_400)
+    }
+}
+
+fn extract_host(url: &str) -> Option<&str> {
+    let without_scheme = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let host = without_scheme.split('/').next()?;
+    let trimmed = host.strip_prefix("www.").unwrap_or(host);
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
     }
 }

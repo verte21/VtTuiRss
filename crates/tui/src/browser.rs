@@ -3,6 +3,25 @@ use std::process::Stdio;
 
 use tokio::process::Command;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenTarget {
+    Split,
+    NewBrowserTab,
+    FloatingPopup,
+    NewRexWindow,
+}
+
+impl OpenTarget {
+    pub fn label(self) -> &'static str {
+        match self {
+            OpenTarget::Split => "split",
+            OpenTarget::NewBrowserTab => "new tab",
+            OpenTarget::FloatingPopup => "popup",
+            OpenTarget::NewRexWindow => "new window",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TerminalBrowser {
     binary: PathBuf,
@@ -24,25 +43,187 @@ impl TerminalBrowser {
         None
     }
 
-    pub async fn open_url(&self, url: &str) -> Result<(), String> {
-        if let Some(browser_key) = self.current_tab_browser_key().await {
-            let escaped_url = serde_json::to_string(url)
-                .map_err(|err| format!("failed to encode URL: {err}"))?;
-            let script = format!("window.location.href = {escaped_url}");
-            let navigated = self
-                .run_silent(&["action", "--browser", &browser_key, "--", "eval", &script])
-                .await
-                .is_ok();
-            if navigated {
-                let _ = self
-                    .run_silent(&["action", "--browser", &browser_key, "done"])
-                    .await;
-                return Ok(());
-            }
+    pub async fn open_url(
+        &self,
+        url: &str,
+        target: OpenTarget,
+        title: &str,
+    ) -> Result<(), String> {
+        match target {
+            OpenTarget::Split => self.open_in_split_reuse(url).await,
+            OpenTarget::NewBrowserTab => self.open_in_new_browser_tab(url).await,
+            OpenTarget::FloatingPopup => self.open_in_rex_popup(url, title).await,
+            OpenTarget::NewRexWindow => self.open_in_rex_window(url, title).await,
+        }
+    }
+
+    pub async fn reload_current_tab_if_open(&self, url: &str) -> Result<bool, String> {
+        let Some(browser_key) = self.current_tab_browser_key().await else {
+            return Ok(false);
+        };
+        self.navigate_existing_tab(&browser_key, url).await?;
+        Ok(true)
+    }
+
+    async fn open_in_split_reuse(&self, url: &str) -> Result<(), String> {
+        if let Some(browser_key) = self.current_tab_browser_key().await
+            && self.navigate_existing_tab(&browser_key, url).await.is_ok()
+        {
+            return Ok(());
         }
 
         self.run_silent(&["open", url, "--split", "right", "--size", "0.65"])
             .await
+    }
+
+    async fn open_in_new_browser_tab(&self, url: &str) -> Result<(), String> {
+        if let Some(browser_key) = self.current_tab_browser_key().await {
+            return self
+                .run_silent(&["new-tab", "--browser", &browser_key, url])
+                .await;
+        }
+
+        self.run_silent(&["open", url, "--split", "right", "--size", "0.65"])
+            .await
+    }
+
+    async fn open_in_rex_popup(&self, url: &str, title: &str) -> Result<(), String> {
+        let Some(rex_bin) = find_in_path("rex") else {
+            return self.open_in_split_reuse(url).await;
+        };
+        let Ok(session_id) = std::env::var("REX_SESSION") else {
+            return self.open_in_split_reuse(url).await;
+        };
+
+        let window_id = self.current_rex_window_id(&rex_bin, &session_id).await;
+        let label = sanitize_label(title);
+        let mut payload = serde_json::json!({
+            "bounds": [0.06, 0.05, 0.88, 0.90],
+            "focus": true,
+            "layout": {
+                "block": {
+                    "flavor": "com.superlogical.terminal.shell",
+                    "label": label,
+                    "options": {
+                        "shell": "none",
+                        "command": [
+                            self.binary.to_string_lossy().to_string(),
+                            "open",
+                            "--no-merge",
+                            url
+                        ]
+                    }
+                }
+            }
+        });
+
+        if let Some(wid) = window_id
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("window_id".to_string(), serde_json::Value::String(wid));
+        }
+
+        let payload_str = payload.to_string();
+        let output = Command::new(&rex_bin)
+            .args([
+                "api",
+                "call",
+                "-s",
+                &session_id,
+                "session.new_layer",
+                &payload_str,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .await
+            .map_err(|err| format!("failed to spawn rex popup: {err}"))?;
+
+        if output.status.success() {
+            Ok(())
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            Err(if stderr.is_empty() {
+                format!("rex popup exited with {}", output.status)
+            } else {
+                stderr
+            })
+        }
+    }
+
+    async fn open_in_rex_window(&self, url: &str, title: &str) -> Result<(), String> {
+        let Some(rex_bin) = find_in_path("rex") else {
+            return self.open_in_new_browser_tab(url).await;
+        };
+        let Ok(session_id) = std::env::var("REX_SESSION") else {
+            return self.open_in_new_browser_tab(url).await;
+        };
+
+        let label = sanitize_label(title);
+        let output = Command::new(&rex_bin)
+            .args([
+                "window",
+                "new",
+                "-s",
+                &session_id,
+                &label,
+                "--",
+                &self.binary.to_string_lossy(),
+                "open",
+                "--no-merge",
+                url,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .await
+            .map_err(|err| format!("failed to spawn rex window: {err}"))?;
+
+        if output.status.success() {
+            Ok(())
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            Err(if stderr.is_empty() {
+                format!("rex window new exited with {}", output.status)
+            } else {
+                stderr
+            })
+        }
+    }
+
+    async fn current_rex_window_id(&self, rex_bin: &PathBuf, session_id: &str) -> Option<String> {
+        let block_id = std::env::var("REX_BLOCK").ok()?;
+        let output = Command::new(rex_bin)
+            .args(["block", "inspect", "-s", session_id, &block_id, "--json"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .await
+            .ok()?;
+
+        if !output.status.success() {
+            return None;
+        }
+        let parsed = serde_json::from_slice::<serde_json::Value>(&output.stdout).ok()?;
+        parsed
+            .pointer("/block/window_id")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string)
+    }
+
+    async fn navigate_existing_tab(&self, browser_key: &str, url: &str) -> Result<(), String> {
+        let escaped_url =
+            serde_json::to_string(url).map_err(|err| format!("failed to encode URL: {err}"))?;
+        let script = format!("window.location.href = {escaped_url}");
+        self.run_silent(&["action", "--browser", browser_key, "--", "eval", &script])
+            .await?;
+        let _ = self
+            .run_silent(&["action", "--browser", browser_key, "done"])
+            .await;
+        Ok(())
     }
 
     async fn current_tab_browser_key(&self) -> Option<String> {
@@ -97,6 +278,15 @@ impl TerminalBrowser {
                 stderr
             })
         }
+    }
+}
+
+fn sanitize_label(title: &str) -> String {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        "Reader".to_string()
+    } else {
+        trimmed.chars().take(32).collect()
     }
 }
 

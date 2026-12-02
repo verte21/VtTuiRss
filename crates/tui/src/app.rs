@@ -3,13 +3,14 @@ use std::path::PathBuf;
 use chrono::Utc;
 use tokio::sync::mpsc::UnboundedSender;
 use vt_rss_core::domain::{
-    Article, ArticleFilter, CoreResult, Feed, InlineSpan, ReaderBlock, ReaderDocument,
+    Article, ArticleFilter, CoreResult, Feed, InlineSpan, ReaderBlock, ReaderDocument, ReaderTheme,
 };
 use vt_rss_core::export::{export_feeds_toml, write_text_file};
 use vt_rss_core::history::NavigationHistory;
 use vt_rss_core::reader::document_from_fallback_html;
 use vt_rss_core::storage::FeedRepository;
 
+use crate::browser::OpenTarget;
 use crate::worker::{WorkerCommand, WorkerEvent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +52,9 @@ pub enum ModalState {
         feed_id: i64,
         feed_title: String,
     },
+    ThemePicker {
+        selected_idx: usize,
+    },
     Help,
 }
 
@@ -68,6 +72,7 @@ pub struct AppState {
     pub reader_fullscreen: bool,
     pub history: NavigationHistory,
     pub has_terminal_browser: bool,
+    pub reader_theme: ReaderTheme,
     pub latest_reader_request_id: u64,
     pub needs_terminal_clear: bool,
     pub modal: ModalState,
@@ -82,6 +87,12 @@ impl AppState {
         data_dir: PathBuf,
         has_terminal_browser: bool,
     ) -> CoreResult<Self> {
+        let reader_theme = repo
+            .get_setting("reader_theme")?
+            .as_deref()
+            .map(ReaderTheme::from_id)
+            .unwrap_or_default();
+
         let mut app = Self {
             repo,
             data_dir,
@@ -96,11 +107,12 @@ impl AppState {
             reader_fullscreen: false,
             history: NavigationHistory::new(),
             has_terminal_browser,
+            reader_theme,
             latest_reader_request_id: 0,
             needs_terminal_clear: false,
             modal: ModalState::None,
             status_message: if has_terminal_browser {
-                "Ready — Enter: Reader Browser, b: Live Page, a: Add Feed".to_string()
+                "Ready — Enter: split, t: new tab, p: popup, T: theme".to_string()
             } else {
                 "Press 'a' to add a feed, '?' for help".to_string()
             },
@@ -221,11 +233,31 @@ impl AppState {
         });
     }
 
+    pub fn set_reader_theme(
+        &mut self,
+        theme: ReaderTheme,
+        cmd_tx: &UnboundedSender<WorkerCommand>,
+    ) {
+        self.reader_theme = theme;
+        let _ = self.repo.set_setting("reader_theme", theme.id());
+        self.status_message = format!("Reader theme set to {}", theme.label());
+
+        if self.has_terminal_browser
+            && let Some(doc) = self.active_document.clone()
+            && doc.clean_html.is_some()
+        {
+            let _ = cmd_tx.send(WorkerCommand::ApplyThemeToActiveDocument {
+                document: Box::new(doc),
+                theme,
+            });
+        }
+    }
+
     pub fn open_selected_article(
         &mut self,
         cmd_tx: &UnboundedSender<WorkerCommand>,
         fullscreen: bool,
-        open_in_terminal_browser: bool,
+        browser_target: Option<OpenTarget>,
     ) {
         let Some(article) = self.selected_article().cloned() else {
             return;
@@ -248,10 +280,9 @@ impl AppState {
         self.latest_reader_request_id = self.latest_reader_request_id.wrapping_add(1);
         let request_id = self.latest_reader_request_id;
         self.is_loading = true;
-        self.status_message = if open_in_terminal_browser {
-            format!("Opening Reader Mode: {}", article.title)
-        } else {
-            format!("Loading article: {}", article.title)
+        self.status_message = match browser_target {
+            Some(target) => format!("Opening Reader ({}): {}", target.label(), article.title),
+            None => format!("Loading article: {}", article.title),
         };
 
         let fallback_html = article
@@ -266,11 +297,16 @@ impl AppState {
             fallback_site: Some(article.feed_title),
             fallback_html,
             bypass_cache: false,
-            open_in_terminal_browser,
+            browser_target,
+            theme: self.reader_theme,
         });
     }
 
-    pub fn open_selected_live_in_browser(&mut self, cmd_tx: &UnboundedSender<WorkerCommand>) {
+    pub fn open_selected_live_in_browser(
+        &mut self,
+        cmd_tx: &UnboundedSender<WorkerCommand>,
+        target: OpenTarget,
+    ) {
         let Some(article) = self.selected_article().cloned() else {
             return;
         };
@@ -282,10 +318,11 @@ impl AppState {
 
         if self.has_terminal_browser {
             self.is_loading = true;
-            self.status_message = format!("Opening live page: {}", article.url);
+            self.status_message = format!("Opening live ({}): {}", target.label(), article.url);
             let _ = cmd_tx.send(WorkerCommand::OpenLiveInTerminalBrowser {
                 url: article.url,
                 title: article.title,
+                target,
             });
         } else {
             match open::that(&article.url) {
@@ -309,7 +346,8 @@ impl AppState {
             fallback_site: None,
             fallback_html: None,
             bypass_cache: false,
-            open_in_terminal_browser: false,
+            browser_target: None,
+            theme: self.reader_theme,
         });
     }
 
@@ -327,7 +365,8 @@ impl AppState {
                 fallback_site: None,
                 fallback_html: None,
                 bypass_cache: false,
-                open_in_terminal_browser: false,
+                browser_target: None,
+                theme: self.reader_theme,
             });
         } else {
             self.status_message = "At start of navigation history".to_string();
@@ -348,7 +387,8 @@ impl AppState {
                 fallback_site: None,
                 fallback_html: None,
                 bypass_cache: false,
-                open_in_terminal_browser: false,
+                browser_target: None,
+                theme: self.reader_theme,
             });
         } else {
             self.status_message = "At end of navigation history".to_string();

@@ -1,7 +1,9 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tokio::sync::mpsc::UnboundedSender;
+use vt_rss_core::domain::ReaderTheme;
 
 use crate::app::{AddFeedField, AppState, ModalState, Pane};
+use crate::browser::OpenTarget;
 use crate::worker::WorkerCommand;
 
 pub fn handle_key_event(
@@ -59,46 +61,71 @@ pub fn handle_key_event(
         KeyCode::Char('e') => {
             app.export_toml_to_data_dir();
         }
+        KeyCode::Char('T') => {
+            let selected_idx = ReaderTheme::ALL
+                .iter()
+                .position(|t| *t == app.reader_theme)
+                .unwrap_or(0);
+            app.modal = ModalState::ThemePicker { selected_idx };
+        }
         KeyCode::Char('z') => {
             if app.reader_fullscreen {
                 app.reader_fullscreen = false;
                 app.needs_terminal_clear = true;
                 app.active_pane = Pane::Articles;
             } else if app.selected_article().is_some() {
-                app.open_selected_article(cmd_tx, true, false);
+                app.open_selected_article(cmd_tx, true, None);
             } else if app.active_document.is_some() {
                 app.reader_fullscreen = true;
                 app.needs_terminal_clear = true;
                 app.active_pane = Pane::Reader;
             }
         }
+        KeyCode::Char('t') => {
+            if app.has_terminal_browser {
+                app.open_selected_article(cmd_tx, false, Some(OpenTarget::NewBrowserTab));
+            } else {
+                app.open_selected_article(cmd_tx, true, None);
+            }
+        }
+        KeyCode::Char('p') => {
+            if app.has_terminal_browser {
+                app.open_selected_article(cmd_tx, false, Some(OpenTarget::FloatingPopup));
+            } else {
+                app.open_selected_article(cmd_tx, true, None);
+            }
+        }
+        KeyCode::Char('w') => {
+            if app.has_terminal_browser {
+                app.open_selected_article(cmd_tx, false, Some(OpenTarget::NewRexWindow));
+            } else {
+                app.open_selected_article(cmd_tx, true, None);
+            }
+        }
         KeyCode::Char('b') => {
-            app.open_selected_live_in_browser(cmd_tx);
+            app.open_selected_live_in_browser(cmd_tx, OpenTarget::Split);
+        }
+        KeyCode::Char('B') => {
+            app.open_selected_live_in_browser(cmd_tx, OpenTarget::NewBrowserTab);
+        }
+        KeyCode::Char('P') => {
+            app.open_selected_live_in_browser(cmd_tx, OpenTarget::FloatingPopup);
         }
         KeyCode::Char('h') | KeyCode::Left => {
             if !app.reader_fullscreen {
-                app.active_pane = match app.active_pane {
-                    Pane::Feeds => Pane::Feeds,
-                    Pane::Articles => Pane::Feeds,
-                    Pane::Reader => Pane::Articles,
-                };
+                app.active_pane = Pane::Feeds;
             }
         }
         KeyCode::Char('l') | KeyCode::Right => {
             if !app.reader_fullscreen {
-                app.active_pane = match app.active_pane {
-                    Pane::Feeds => Pane::Articles,
-                    Pane::Articles => Pane::Reader,
-                    Pane::Reader => Pane::Reader,
-                };
+                app.active_pane = Pane::Articles;
             }
         }
         KeyCode::Tab => {
             if !app.reader_fullscreen {
                 app.active_pane = match app.active_pane {
                     Pane::Feeds => Pane::Articles,
-                    Pane::Articles => Pane::Reader,
-                    Pane::Reader => Pane::Feeds,
+                    Pane::Articles | Pane::Reader => Pane::Feeds,
                 };
             }
         }
@@ -123,14 +150,14 @@ pub fn handle_key_event(
             }
             Pane::Articles => {
                 if app.has_terminal_browser {
-                    app.open_selected_article(cmd_tx, false, true);
+                    app.open_selected_article(cmd_tx, false, Some(OpenTarget::Split));
                 } else {
-                    app.open_selected_article(cmd_tx, true, false);
+                    app.open_selected_article(cmd_tx, true, None);
                 }
             }
             Pane::Reader => {
                 if app.has_terminal_browser {
-                    app.open_selected_article(cmd_tx, false, true);
+                    app.open_selected_article(cmd_tx, false, Some(OpenTarget::Split));
                 } else {
                     app.reader_fullscreen = !app.reader_fullscreen;
                     app.needs_terminal_clear = true;
@@ -466,6 +493,32 @@ fn handle_modal_key(
             }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                 app.modal = ModalState::None;
+            }
+            _ => {}
+        },
+        ModalState::ThemePicker { mut selected_idx } => match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                app.modal = ModalState::None;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                selected_idx = (selected_idx + 1).min(ReaderTheme::ALL.len() - 1);
+                app.modal = ModalState::ThemePicker { selected_idx };
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                selected_idx = selected_idx.saturating_sub(1);
+                app.modal = ModalState::ThemePicker { selected_idx };
+            }
+            KeyCode::Enter => {
+                let theme = ReaderTheme::ALL[selected_idx];
+                app.modal = ModalState::None;
+                app.set_reader_theme(theme, cmd_tx);
+            }
+            KeyCode::Char(ch @ '1'..='6') => {
+                let idx = (ch as usize) - ('1' as usize);
+                if let Some(&theme) = ReaderTheme::ALL.get(idx) {
+                    app.modal = ModalState::None;
+                    app.set_reader_theme(theme, cmd_tx);
+                }
             }
             _ => {}
         },

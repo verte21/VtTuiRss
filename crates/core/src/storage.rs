@@ -71,6 +71,11 @@ impl FeedRepository {
                 fetched_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
             CREATE VIRTUAL TABLE IF NOT EXISTS articles_fts USING fts5(
                 title,
                 summary,
@@ -429,6 +434,30 @@ impl FeedRepository {
         )?;
         Ok(count as usize)
     }
+
+    pub fn get_setting(&self, key: &str) -> CoreResult<Option<String>> {
+        let value = self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(value)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> CoreResult<()> {
+        self.conn.execute(
+            "
+            INSERT INTO settings (key, value)
+            VALUES (?1, ?2)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            ",
+            params![key, value],
+        )?;
+        Ok(())
+    }
 }
 
 fn sanitize_fts_query(raw: &str) -> String {
@@ -525,5 +554,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(cached.title, "Announcing Rust 1.100");
+
+        repo.set_setting("reader_theme", "sepia").unwrap();
+        assert_eq!(
+            repo.get_setting("reader_theme").unwrap().as_deref(),
+            Some("sepia")
+        );
     }
 }

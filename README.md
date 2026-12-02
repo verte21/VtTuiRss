@@ -25,8 +25,12 @@ cargo run --release -p vt-rss-tui -- export subscriptions.opml --format opml
 | :--- | :--- |
 | `h` / `l` / `Tab` | Switch pane (`Feeds` \| `Articles` \| `Reader`) |
 | `j` / `k` / `Ctrl+d` / `Ctrl+u` | Move selection / scroll Reader Mode |
-| `Enter` | Open clean Reader Mode HTML inside `terminal-browser` split pane (falls back to Full-Screen TUI Reader if unavailable) |
-| `b` | Open full live webpage inside `terminal-browser` split pane |
+| `Enter` | Reader Mode in side-by-side `terminal-browser` split (reuses active tab) |
+| `t` | Reader Mode in a **new `terminal-browser` tab** |
+| `p` | Reader Mode in a **floating Rex popup window** |
+| `w` | Reader Mode in a **new Rex window (tab)** |
+| `b` / `B` / `P` | Live webpage in split / new browser tab / floating Rex popup |
+| `T` | **Theme Picker** (`Midnight`, `Catppuccin Mocha`, `Gruvbox Dark`, `Tokyo Night`, `Sepia Paper`, `Clean Light`) |
 | `z` | Toggle built-in Full-Screen TUI Reader Mode (~88-col centered) |
 | `f` | Follow numbered link `[1]`, `[2]` inside Reader Mode |
 | `H` / `L` / `Backspace` | Browser Back / Forward across followed links |

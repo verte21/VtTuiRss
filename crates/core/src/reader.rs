@@ -10,7 +10,9 @@ use reqwest::header::USER_AGENT;
 use scraper::{Html, Node};
 use url::Url;
 
-use crate::domain::{CoreError, CoreResult, InlineSpan, LinkRef, ReaderBlock, ReaderDocument};
+use crate::domain::{
+    CoreError, CoreResult, InlineSpan, LinkRef, ReaderBlock, ReaderDocument, ReaderTheme,
+};
 
 const READER_USER_AGENT: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) VtTuiRss/0.1";
@@ -94,17 +96,154 @@ pub fn document_from_fallback_html(
     }
 }
 
-pub fn write_reader_html_file(cache_dir: &Path, doc: &ReaderDocument) -> CoreResult<PathBuf> {
+pub fn write_reader_html_file(
+    cache_dir: &Path,
+    doc: &ReaderDocument,
+    theme: ReaderTheme,
+) -> CoreResult<PathBuf> {
     std::fs::create_dir_all(cache_dir)?;
     let mut hasher = DefaultHasher::new();
     doc.url.hash(&mut hasher);
     let filename = format!("article-{:016x}.html", hasher.finish());
     let path = cache_dir.join(filename);
-    std::fs::write(&path, render_reader_html(doc))?;
+    std::fs::write(&path, render_reader_html(doc, theme))?;
     Ok(path)
 }
 
-pub fn render_reader_html(doc: &ReaderDocument) -> String {
+struct ThemePalette {
+    color_scheme: &'static str,
+    bg: &'static str,
+    fg: &'static str,
+    heading: &'static str,
+    muted: &'static str,
+    accent: &'static str,
+    accent_underline: &'static str,
+    accent_bg: &'static str,
+    accent_bg_hover: &'static str,
+    accent_border: &'static str,
+    surface: &'static str,
+    border: &'static str,
+    code_bg: &'static str,
+    code_fg: &'static str,
+    pre_fg: &'static str,
+    font_body: &'static str,
+}
+
+fn palette_for(theme: ReaderTheme) -> ThemePalette {
+    match theme {
+        ReaderTheme::Midnight => ThemePalette {
+            color_scheme: "dark",
+            bg: "#111318",
+            fg: "#e4e7ee",
+            heading: "#f6f8fc",
+            muted: "#8b95a7",
+            accent: "#67e8f9",
+            accent_underline: "#2c5b66",
+            accent_bg: "#142229",
+            accent_bg_hover: "#1a303a",
+            accent_border: "#23424d",
+            surface: "#171b22",
+            border: "#262b36",
+            code_bg: "#1b202a",
+            code_fg: "#a7f3d0",
+            pre_fg: "#d8dee9",
+            font_body: r#"-apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif"#,
+        },
+        ReaderTheme::Catppuccin => ThemePalette {
+            color_scheme: "dark",
+            bg: "#1e1e2e",
+            fg: "#cdd6f4",
+            heading: "#f5e0dc",
+            muted: "#a6adc8",
+            accent: "#89b4fa",
+            accent_underline: "#45475a",
+            accent_bg: "#26263a",
+            accent_bg_hover: "#313244",
+            accent_border: "#45475a",
+            surface: "#181825",
+            border: "#313244",
+            code_bg: "#313244",
+            code_fg: "#a6e3a1",
+            pre_fg: "#cdd6f4",
+            font_body: r#"-apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif"#,
+        },
+        ReaderTheme::Gruvbox => ThemePalette {
+            color_scheme: "dark",
+            bg: "#1d2021",
+            fg: "#ebdbb2",
+            heading: "#fbf1c7",
+            muted: "#a89984",
+            accent: "#8ec07c",
+            accent_underline: "#504945",
+            accent_bg: "#282828",
+            accent_bg_hover: "#3c3836",
+            accent_border: "#504945",
+            surface: "#282828",
+            border: "#3c3836",
+            code_bg: "#282828",
+            code_fg: "#fabd2f",
+            pre_fg: "#ebdbb2",
+            font_body: r#"-apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif"#,
+        },
+        ReaderTheme::TokyoNight => ThemePalette {
+            color_scheme: "dark",
+            bg: "#1a1b26",
+            fg: "#c0caf5",
+            heading: "#e0e7ff",
+            muted: "#787c99",
+            accent: "#7aa2f7",
+            accent_underline: "#3b4261",
+            accent_bg: "#202336",
+            accent_bg_hover: "#292e42",
+            accent_border: "#3b4261",
+            surface: "#16161e",
+            border: "#292e42",
+            code_bg: "#24283b",
+            code_fg: "#9ece6a",
+            pre_fg: "#c0caf5",
+            font_body: r#"-apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif"#,
+        },
+        ReaderTheme::Sepia => ThemePalette {
+            color_scheme: "light",
+            bg: "#f4ecd8",
+            fg: "#3b3026",
+            heading: "#221a12",
+            muted: "#786652",
+            accent: "#9a441f",
+            accent_underline: "#cfa88a",
+            accent_bg: "#ebe0c7",
+            accent_bg_hover: "#e2d3b2",
+            accent_border: "#d4c2a1",
+            surface: "#ece2cb",
+            border: "#d8c9ac",
+            code_bg: "#e7dbc0",
+            code_fg: "#6b3a19",
+            pre_fg: "#33281d",
+            font_body: r#"Charter, "Iowan Old Style", Georgia, Cambria, serif"#,
+        },
+        ReaderTheme::Light => ThemePalette {
+            color_scheme: "light",
+            bg: "#ffffff",
+            fg: "#1f2328",
+            heading: "#0d1117",
+            muted: "#59636e",
+            accent: "#0969da",
+            accent_underline: "#9ecbff",
+            accent_bg: "#f0f6fc",
+            accent_bg_hover: "#ddf4ff",
+            accent_border: "#b6e3ff",
+            surface: "#f6f8fa",
+            border: "#d0d7de",
+            code_bg: "#f3f4f6",
+            code_fg: "#116329",
+            pre_fg: "#1f2328",
+            font_body: r#"-apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif"#,
+        },
+    }
+}
+
+pub fn render_reader_html(doc: &ReaderDocument, theme: ReaderTheme) -> String {
+    let p = palette_for(theme);
     let escaped_title = escape_html(&doc.title);
     let escaped_url = escape_html(&doc.url);
 
@@ -137,14 +276,31 @@ pub fn render_reader_html(doc: &ReaderDocument) -> String {
 <base href="{escaped_url}" />
 <title>{escaped_title}</title>
 <style>
-  :root {{ color-scheme: dark; }}
+  :root {{
+    color-scheme: {scheme};
+    --bg: {bg};
+    --fg: {fg};
+    --heading: {heading};
+    --muted: {muted};
+    --accent: {accent};
+    --accent-underline: {accent_underline};
+    --accent-bg: {accent_bg};
+    --accent-bg-hover: {accent_bg_hover};
+    --accent-border: {accent_border};
+    --surface: {surface};
+    --border: {border};
+    --code-bg: {code_bg};
+    --code-fg: {code_fg};
+    --pre-fg: {pre_fg};
+    --font-body: {font_body};
+  }}
   * {{ box-sizing: border-box; }}
   body {{
     margin: 0;
     padding: 2.2rem 1.5rem 5rem;
-    background: #111318;
-    color: #e4e7ee;
-    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: var(--font-body);
     font-size: 18px;
     line-height: 1.72;
     -webkit-font-smoothing: antialiased;
@@ -154,7 +310,7 @@ pub fn render_reader_html(doc: &ReaderDocument) -> String {
     margin: 0 auto;
   }}
   header.reader-header {{
-    border-bottom: 1px solid #262b36;
+    border-bottom: 1px solid var(--border);
     padding-bottom: 1.2rem;
     margin-bottom: 2rem;
   }}
@@ -162,69 +318,69 @@ pub fn render_reader_html(doc: &ReaderDocument) -> String {
     margin: 0 0 0.6rem;
     font-size: 2rem;
     line-height: 1.25;
-    color: #f6f8fc;
+    color: var(--heading);
     letter-spacing: -0.02em;
   }}
   .meta {{
-    color: #8b95a7;
+    color: var(--muted);
     font-size: 0.92rem;
     margin-bottom: 0.7rem;
   }}
   .source-link {{
     display: inline-block;
     font-size: 0.85rem;
-    color: #67e8f9;
+    color: var(--accent);
     text-decoration: none;
-    border: 1px solid #23424d;
-    background: #142229;
+    border: 1px solid var(--accent-border);
+    background: var(--accent-bg);
     padding: 0.25rem 0.65rem;
     border-radius: 6px;
   }}
-  .source-link:hover {{ background: #1a303a; }}
+  .source-link:hover {{ background: var(--accent-bg-hover); }}
   article h1, article h2, article h3, article h4 {{
-    color: #f3f6fb;
+    color: var(--heading);
     line-height: 1.3;
     margin-top: 2rem;
     margin-bottom: 0.7rem;
   }}
-  article a {{ color: #67e8f9; text-decoration-color: #2c5b66; text-underline-offset: 3px; }}
-  article a:hover {{ text-decoration-color: #67e8f9; }}
+  article a {{ color: var(--accent); text-decoration-color: var(--accent-underline); text-underline-offset: 3px; }}
+  article a:hover {{ text-decoration-color: var(--accent); }}
   article img, article video, article figure {{
     max-width: 100%;
     height: auto;
     border-radius: 8px;
   }}
   article figure {{ margin: 1.5rem 0; }}
-  article figcaption {{ color: #8b95a7; font-size: 0.88rem; margin-top: 0.4rem; }}
+  article figcaption {{ color: var(--muted); font-size: 0.88rem; margin-top: 0.4rem; }}
   article blockquote {{
     margin: 1.4rem 0;
     padding: 0.4rem 1.1rem;
-    border-left: 3px solid #38bdf8;
-    color: #b7c0d0;
-    background: #171b22;
+    border-left: 3px solid var(--accent);
+    color: var(--muted);
+    background: var(--surface);
     border-radius: 0 6px 6px 0;
   }}
   article pre {{
     overflow-x: auto;
     padding: 1rem 1.2rem;
-    background: #181c24;
-    border: 1px solid #262c38;
+    background: var(--surface);
+    border: 1px solid var(--border);
     border-radius: 8px;
     font-size: 0.88rem;
     line-height: 1.55;
   }}
   article code {{
     font-family: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
-    background: #1b202a;
+    background: var(--code-bg);
     padding: 0.12rem 0.35rem;
     border-radius: 4px;
     font-size: 0.9em;
-    color: #a7f3d0;
+    color: var(--code-fg);
   }}
   article pre code {{
     background: transparent;
     padding: 0;
-    color: #d8dee9;
+    color: var(--pre-fg);
   }}
   article table {{
     width: 100%;
@@ -233,12 +389,12 @@ pub fn render_reader_html(doc: &ReaderDocument) -> String {
     font-size: 0.92rem;
   }}
   article th, article td {{
-    border: 1px solid #282f3c;
+    border: 1px solid var(--border);
     padding: 0.55rem 0.75rem;
     text-align: left;
   }}
-  article th {{ background: #181c24; }}
-  article hr {{ border: 0; border-top: 1px solid #262b36; margin: 2rem 0; }}
+  article th {{ background: var(--surface); }}
+  article hr {{ border: 0; border-top: 1px solid var(--border); margin: 2rem 0; }}
 </style>
 </head>
 <body>
@@ -254,7 +410,23 @@ pub fn render_reader_html(doc: &ReaderDocument) -> String {
   </main>
 </body>
 </html>
-"#
+"#,
+        scheme = p.color_scheme,
+        bg = p.bg,
+        fg = p.fg,
+        heading = p.heading,
+        muted = p.muted,
+        accent = p.accent,
+        accent_underline = p.accent_underline,
+        accent_bg = p.accent_bg,
+        accent_bg_hover = p.accent_bg_hover,
+        accent_border = p.accent_border,
+        surface = p.surface,
+        border = p.border,
+        code_bg = p.code_bg,
+        code_fg = p.code_fg,
+        pre_fg = p.pre_fg,
+        font_body = p.font_body,
     )
 }
 
@@ -632,8 +804,9 @@ mod tests {
             ReaderBlock::Image { url, alt } if url == "https://example.org/hero.png" && alt == "Architecture diagram"
         )));
 
-        let rendered = super::render_reader_html(&doc);
+        let rendered = super::render_reader_html(&doc, crate::domain::ReaderTheme::Sepia);
         assert!(rendered.contains("<base href=\"https://example.org/post\" />"));
         assert!(rendered.contains("Fast Terminal Reading"));
+        assert!(rendered.contains("#f4ecd8"));
     }
 }
