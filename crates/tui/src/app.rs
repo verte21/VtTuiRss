@@ -1,0 +1,342 @@
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+use ratatui_image::picker::Picker;
+use ratatui_image::protocol::StatefulProtocol;
+use tokio::sync::mpsc::UnboundedSender;
+use vt_rss_core::domain::{Article, ArticleFilter, CoreResult, Feed, ReaderDocument};
+use vt_rss_core::export::{export_feeds_toml, write_text_file};
+use vt_rss_core::history::NavigationHistory;
+use vt_rss_core::storage::FeedRepository;
+
+use crate::worker::{WorkerCommand, WorkerEvent};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pane {
+    Feeds,
+    Articles,
+    Reader,
+}
+
+#[derive(Debug, Clone)]
+pub enum FeedSidebarItem {
+    All { unread: usize },
+    Unread { unread: usize },
+    Starred { count: usize },
+    Feed(Feed),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddFeedField {
+    Url,
+    Folder,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModalState {
+    None,
+    AddFeed {
+        url: String,
+        folder: String,
+        active_field: AddFeedField,
+    },
+    LinkJump {
+        input: String,
+    },
+    Search {
+        query: String,
+    },
+    ConfirmDelete {
+        feed_id: i64,
+        feed_title: String,
+    },
+    Help,
+}
+
+pub struct AppState {
+    pub repo: FeedRepository,
+    pub data_dir: PathBuf,
+    pub active_pane: Pane,
+    pub sidebar_items: Vec<FeedSidebarItem>,
+    pub selected_sidebar_idx: usize,
+    pub articles: Vec<Article>,
+    pub selected_article_idx: usize,
+    pub active_search: Option<String>,
+    pub active_document: Option<ReaderDocument>,
+    pub reader_scroll: u16,
+    pub reader_fullscreen: bool,
+    pub history: NavigationHistory,
+    pub image_picker: Option<Picker>,
+    pub image_protocols: HashMap<String, StatefulProtocol>,
+    pub pending_images: HashSet<String>,
+    pub modal: ModalState,
+    pub status_message: String,
+    pub is_loading: bool,
+    pub should_quit: bool,
+}
+
+impl AppState {
+    pub fn new(
+        repo: FeedRepository,
+        data_dir: PathBuf,
+        image_picker: Option<Picker>,
+    ) -> CoreResult<Self> {
+        let mut app = Self {
+            repo,
+            data_dir,
+            active_pane: Pane::Feeds,
+            sidebar_items: Vec::new(),
+            selected_sidebar_idx: 0,
+            articles: Vec::new(),
+            selected_article_idx: 0,
+            active_search: None,
+            active_document: None,
+            reader_scroll: 0,
+            reader_fullscreen: false,
+            history: NavigationHistory::new(),
+            image_picker,
+            image_protocols: HashMap::new(),
+            pending_images: HashSet::new(),
+            modal: ModalState::None,
+            status_message: "Press 'a' to add a feed, '?' for help".to_string(),
+            is_loading: false,
+            should_quit: false,
+        };
+        app.reload_feeds_and_articles()?;
+        Ok(app)
+    }
+
+    pub fn reload_feeds_and_articles(&mut self) -> CoreResult<()> {
+        let feeds = self.repo.list_feeds()?;
+        let total_unread = self.repo.total_unread_count()?;
+        let total_starred = self.repo.total_starred_count()?;
+
+        let mut items = Vec::with_capacity(feeds.len() + 3);
+        items.push(FeedSidebarItem::All {
+            unread: total_unread,
+        });
+        items.push(FeedSidebarItem::Unread {
+            unread: total_unread,
+        });
+        items.push(FeedSidebarItem::Starred {
+            count: total_starred,
+        });
+        for feed in feeds {
+            items.push(FeedSidebarItem::Feed(feed));
+        }
+
+        self.sidebar_items = items;
+        if self.selected_sidebar_idx >= self.sidebar_items.len() {
+            self.selected_sidebar_idx = self.sidebar_items.len().saturating_sub(1);
+        }
+        self.reload_articles()?;
+        Ok(())
+    }
+
+    pub fn reload_articles(&mut self) -> CoreResult<()> {
+        let filter = self.current_filter();
+        self.articles = self.repo.list_articles(&filter, 300)?;
+        if self.selected_article_idx >= self.articles.len() {
+            self.selected_article_idx = self.articles.len().saturating_sub(1);
+        }
+        Ok(())
+    }
+
+    pub fn current_filter(&self) -> ArticleFilter {
+        if let Some(query) = &self.active_search {
+            return ArticleFilter::Search(query.clone());
+        }
+        match self.sidebar_items.get(self.selected_sidebar_idx) {
+            Some(FeedSidebarItem::All { .. }) | None => ArticleFilter::All,
+            Some(FeedSidebarItem::Unread { .. }) => ArticleFilter::Unread,
+            Some(FeedSidebarItem::Starred { .. }) => ArticleFilter::Starred,
+            Some(FeedSidebarItem::Feed(feed)) => ArticleFilter::Feed(feed.id),
+        }
+    }
+
+    pub fn selected_article(&self) -> Option<&Article> {
+        self.articles.get(self.selected_article_idx)
+    }
+
+    pub fn selected_feed(&self) -> Option<&Feed> {
+        match self.sidebar_items.get(self.selected_sidebar_idx) {
+            Some(FeedSidebarItem::Feed(feed)) => Some(feed),
+            _ => None,
+        }
+    }
+
+    pub fn all_feeds(&self) -> Vec<Feed> {
+        self.sidebar_items
+            .iter()
+            .filter_map(|item| match item {
+                FeedSidebarItem::Feed(feed) => Some(feed.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn open_selected_article(
+        &mut self,
+        cmd_tx: &UnboundedSender<WorkerCommand>,
+        fullscreen: bool,
+    ) {
+        let Some(article) = self.selected_article().cloned() else {
+            return;
+        };
+
+        if !article.is_read {
+            let _ = self.repo.set_article_read(article.id, true);
+            let _ = self.reload_feeds_and_articles();
+        }
+
+        self.reader_scroll = 0;
+        self.reader_fullscreen = fullscreen;
+        if fullscreen {
+            self.active_pane = Pane::Reader;
+        }
+        self.history.reset(article.url.clone());
+        self.is_loading = true;
+        self.status_message = format!("Loading reader mode: {}", article.title);
+
+        let fallback_html = article
+            .content_html
+            .or_else(|| article.summary.map(|s| format!("<p>{s}</p>")));
+
+        let _ = cmd_tx.send(WorkerCommand::FetchReader {
+            url: article.url,
+            fallback_title: article.title,
+            fallback_byline: article.author,
+            fallback_site: Some(article.feed_title),
+            fallback_html,
+            bypass_cache: false,
+        });
+    }
+
+    pub fn navigate_to_url(&mut self, url: String, cmd_tx: &UnboundedSender<WorkerCommand>) {
+        self.history.push(url.clone());
+        self.reader_scroll = 0;
+        self.is_loading = true;
+        self.status_message = format!("Following link: {url}");
+        let _ = cmd_tx.send(WorkerCommand::FetchReader {
+            url,
+            fallback_title: "Web Page".to_string(),
+            fallback_byline: None,
+            fallback_site: None,
+            fallback_html: None,
+            bypass_cache: false,
+        });
+    }
+
+    pub fn navigate_back(&mut self, cmd_tx: &UnboundedSender<WorkerCommand>) {
+        if let Some(url) = self.history.go_back().map(ToString::to_string) {
+            self.reader_scroll = 0;
+            self.is_loading = true;
+            self.status_message = format!("Back: {url}");
+            let _ = cmd_tx.send(WorkerCommand::FetchReader {
+                url,
+                fallback_title: "Web Page".to_string(),
+                fallback_byline: None,
+                fallback_site: None,
+                fallback_html: None,
+                bypass_cache: false,
+            });
+        } else {
+            self.status_message = "At start of navigation history".to_string();
+        }
+    }
+
+    pub fn navigate_forward(&mut self, cmd_tx: &UnboundedSender<WorkerCommand>) {
+        if let Some(url) = self.history.go_forward().map(ToString::to_string) {
+            self.reader_scroll = 0;
+            self.is_loading = true;
+            self.status_message = format!("Forward: {url}");
+            let _ = cmd_tx.send(WorkerCommand::FetchReader {
+                url,
+                fallback_title: "Web Page".to_string(),
+                fallback_byline: None,
+                fallback_site: None,
+                fallback_html: None,
+                bypass_cache: false,
+            });
+        } else {
+            self.status_message = "At end of navigation history".to_string();
+        }
+    }
+
+    pub fn export_toml_to_data_dir(&mut self) {
+        let feeds = self.all_feeds();
+        let target = self.data_dir.join("feeds.toml");
+        match export_feeds_toml(&feeds).and_then(|toml| write_text_file(&target, &toml)) {
+            Ok(()) => {
+                self.status_message = format!("Exported {} feeds to {}", feeds.len(), target.display());
+            }
+            Err(err) => {
+                self.status_message = format!("Export failed: {err}");
+            }
+        }
+    }
+
+    pub fn handle_worker_event(
+        &mut self,
+        event: WorkerEvent,
+        cmd_tx: &UnboundedSender<WorkerCommand>,
+    ) {
+        match event {
+            WorkerEvent::FeedAdded { title, inserted } => {
+                self.is_loading = false;
+                let _ = self.reload_feeds_and_articles();
+                self.status_message = format!("Added '{title}' ({inserted} articles)");
+            }
+            WorkerEvent::FeedRefreshed { title, inserted } => {
+                self.is_loading = false;
+                let _ = self.reload_feeds_and_articles();
+                self.status_message = format!("Refreshed '{title}' (+{inserted} new)");
+            }
+            WorkerEvent::AllRefreshed {
+                total_inserted,
+                failed,
+            } => {
+                self.is_loading = false;
+                let _ = self.reload_feeds_and_articles();
+                if failed > 0 {
+                    self.status_message =
+                        format!("Refreshed all (+{total_inserted} new, {failed} failed)");
+                } else {
+                    self.status_message = format!("Refreshed all feeds (+{total_inserted} new)");
+                }
+            }
+            WorkerEvent::ReaderLoaded(document) => {
+                self.is_loading = false;
+                let doc = *document;
+                self.status_message = format!(
+                    "{} ({} links)",
+                    doc.title,
+                    doc.links.len()
+                );
+
+                if self.image_picker.is_some()
+                    && let Some(first_image_url) = doc.image_urls().into_iter().next()
+                    && !self.image_protocols.contains_key(&first_image_url)
+                    && self.pending_images.insert(first_image_url.clone())
+                {
+                    let _ = cmd_tx.send(WorkerCommand::FetchImage {
+                        url: first_image_url,
+                    });
+                }
+
+                self.active_document = Some(doc);
+            }
+            WorkerEvent::ImageLoaded { url, image } => {
+                self.pending_images.remove(&url);
+                if let Some(picker) = &self.image_picker {
+                    let protocol = picker.new_resize_protocol(image);
+                    self.image_protocols.insert(url, protocol);
+                }
+            }
+            WorkerEvent::Error(message) => {
+                self.is_loading = false;
+                self.status_message = format!("Error: {message}");
+            }
+        }
+    }
+}

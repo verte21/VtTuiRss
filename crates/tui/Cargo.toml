@@ -1,0 +1,23 @@
+[package]
+name = "vt-rss-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "vt-tui-rss"
+path = "src/main.rs"
+
+[dependencies]
+vt-rss-core = { path = "../core" }
+chrono = "0.4"
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.29"
+directories = "6"
+image = "0.25"
+open = "5"
+ratatui = "0.30"
+ratatui-image = { version = "10", default-features = false, features = ["image-defaults", "crossterm"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip"] }
+syntect = "5"
+tokio = { version = "1", features = ["full"] }
