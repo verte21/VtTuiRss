@@ -48,13 +48,67 @@ impl TerminalBrowser {
         url: &str,
         target: OpenTarget,
         title: &str,
-    ) -> Result<(), String> {
+    ) -> Result<Option<String>, String> {
         match target {
-            OpenTarget::Split => self.open_in_split_reuse(url).await,
-            OpenTarget::NewBrowserTab => self.open_in_new_browser_tab(url).await,
+            OpenTarget::Split => {
+                self.open_in_split_reuse(url).await?;
+                Ok(None)
+            }
+            OpenTarget::NewBrowserTab => {
+                self.open_in_new_browser_tab(url).await?;
+                Ok(None)
+            }
             OpenTarget::FloatingPopup => self.open_in_rex_popup(url, title).await,
-            OpenTarget::NewRexWindow => self.open_in_rex_window(url, title).await,
+            OpenTarget::NewRexWindow => {
+                self.open_in_rex_window(url, title).await?;
+                Ok(None)
+            }
         }
+    }
+
+    pub async fn close_rex_layer(layer_id: &str) -> Result<(), String> {
+        let Some(rex_bin) = find_in_path("rex") else {
+            return Ok(());
+        };
+        let Ok(session_id) = std::env::var("REX_SESSION") else {
+            return Ok(());
+        };
+
+        let close_payload = serde_json::json!({ "layer_id": layer_id }).to_string();
+        let _ = Command::new(&rex_bin)
+            .args([
+                "api",
+                "call",
+                "-s",
+                &session_id,
+                "session.close_layer",
+                &close_payload,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .await;
+
+        if let Ok(block_id) = std::env::var("REX_BLOCK") {
+            let focus_payload = serde_json::json!({ "block_id": block_id }).to_string();
+            let _ = Command::new(&rex_bin)
+                .args([
+                    "api",
+                    "call",
+                    "-s",
+                    &session_id,
+                    "session.focus_block",
+                    &focus_payload,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .await;
+        }
+
+        Ok(())
     }
 
     pub async fn reload_current_tab_if_open(&self, url: &str) -> Result<bool, String> {
@@ -124,12 +178,14 @@ impl TerminalBrowser {
             .await
     }
 
-    async fn open_in_rex_popup(&self, url: &str, title: &str) -> Result<(), String> {
+    async fn open_in_rex_popup(&self, url: &str, title: &str) -> Result<Option<String>, String> {
         let Some(rex_bin) = find_in_path("rex") else {
-            return self.open_in_split_reuse(url).await;
+            self.open_in_split_reuse(url).await?;
+            return Ok(None);
         };
         let Ok(session_id) = std::env::var("REX_SESSION") else {
-            return self.open_in_split_reuse(url).await;
+            self.open_in_split_reuse(url).await?;
+            return Ok(None);
         };
 
         let window_id = self.current_rex_window_id(&rex_bin, &session_id).await;
@@ -178,7 +234,10 @@ impl TerminalBrowser {
             .map_err(|err| format!("failed to spawn rex popup: {err}"))?;
 
         if output.status.success() {
-            Ok(())
+            let layer_id = serde_json::from_slice::<serde_json::Value>(&output.stdout)
+                .ok()
+                .and_then(|v| v.get("layer_id").and_then(|id| id.as_str()).map(ToString::to_string));
+            Ok(layer_id)
         } else {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             Err(if stderr.is_empty() {

@@ -523,7 +523,7 @@ fn palette_for(theme: ReaderTheme) -> ThemePalette {
 }
 
 pub fn render_reader_html(doc: &ReaderDocument, theme: ReaderTheme) -> String {
-    render_reader_html_with_actions(doc, theme, None, None)
+    render_reader_html_with_actions(doc, theme, None, None, None)
 }
 
 pub fn render_reader_html_with_actions(
@@ -531,6 +531,7 @@ pub fn render_reader_html_with_actions(
     theme: ReaderTheme,
     ask_endpoint: Option<&str>,
     agent_label: Option<&str>,
+    close_endpoint: Option<&str>,
 ) -> String {
     let p = palette_for(theme);
     let escaped_title = escape_html(&doc.title);
@@ -549,48 +550,74 @@ pub fn render_reader_html_with_actions(
         format!("<div class=\"meta\">{}</div>", meta_parts.join(" &middot; "))
     };
 
-    let (ask_button_html, ask_script_html) = match ask_endpoint {
-        Some(endpoint) => {
-            let escaped_ep = escape_html(endpoint);
+    let ask_button_html = match ask_endpoint {
+        Some(_) => {
             let label = escape_html(agent_label.unwrap_or("AI"));
-            let button = format!(
+            format!(
                 "<button id=\"vt-ask-ai\" class=\"action-btn\" type=\"button\">&#10022; Ask {label} <kbd>c</kbd></button>"
-            );
-            let script = format!(
-                r#"<script>
+            )
+        }
+        None => String::new(),
+    };
+
+    let close_button_html = match close_endpoint {
+        Some(_) => "<button id=\"vt-close-popup\" class=\"action-btn close-btn\" type=\"button\">&#10005; Close <kbd>Esc</kbd></button>".to_string(),
+        None => String::new(),
+    };
+
+    let ask_js_endpoint = ask_endpoint.map(escape_html).unwrap_or_default();
+    let close_js_endpoint = close_endpoint.map(escape_html).unwrap_or_default();
+    let actions_script_html = if ask_endpoint.is_some() || close_endpoint.is_some() {
+        format!(
+            r#"<script>
 (() => {{
-  const btn = document.getElementById('vt-ask-ai');
-  if (!btn) return;
-  const original = btn.innerHTML;
-  let busy = false;
+  const askEndpoint = '{ask_js_endpoint}';
+  const closeEndpoint = '{close_js_endpoint}';
+  const askBtn = document.getElementById('vt-ask-ai');
+  const closeBtn = document.getElementById('vt-close-popup');
+  const askOriginal = askBtn ? askBtn.innerHTML : '';
+  let askBusy = false;
+
   async function triggerAsk() {{
-    if (busy) return;
-    busy = true;
-    btn.textContent = '✦ Launching…';
+    if (!askEndpoint || askBusy) return;
+    askBusy = true;
+    if (askBtn) askBtn.textContent = '✦ Launching…';
     try {{
-      const res = await fetch('{escaped_ep}', {{ method: 'POST' }});
-      btn.textContent = res.ok ? '✦ Agent opened' : '✦ Launch failed';
+      const res = await fetch(askEndpoint, {{ method: 'POST' }});
+      if (askBtn) askBtn.textContent = res.ok ? '✦ Agent opened' : '✦ Launch failed';
     }} catch (_) {{
-      btn.textContent = '✦ Launch failed';
+      if (askBtn) askBtn.textContent = '✦ Launch failed';
     }}
-    setTimeout(() => {{ btn.innerHTML = original; busy = false; }}, 1800);
+    setTimeout(() => {{ if (askBtn) askBtn.innerHTML = askOriginal; askBusy = false; }}, 1800);
   }}
-  btn.addEventListener('click', triggerAsk);
+
+  async function triggerClose() {{
+    if (!closeEndpoint) return;
+    try {{
+      await fetch(closeEndpoint, {{ method: 'POST' }});
+    }} catch (_) {{}}
+  }}
+
+  if (askBtn) askBtn.addEventListener('click', triggerAsk);
+  if (closeBtn) closeBtn.addEventListener('click', triggerClose);
+
   window.addEventListener('keydown', (e) => {{
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     const tag = (e.target && e.target.tagName || '').toLowerCase();
     if (tag === 'input' || tag === 'textarea' || (e.target && e.target.isContentEditable)) return;
-    if (e.key === 'c') {{
+    if (e.key === 'Escape' && closeEndpoint) {{
+      e.preventDefault();
+      triggerClose();
+    }} else if (e.key === 'c' && askEndpoint) {{
       e.preventDefault();
       triggerAsk();
     }}
   }});
 }})();
 </script>"#
-            );
-            (button, script)
-        }
-        None => (String::new(), String::new()),
+        )
+    } else {
+        String::new()
     };
 
     let body_html = doc
@@ -758,13 +785,14 @@ pub fn render_reader_html_with_actions(
       <div class="header-actions">
         <a class="source-link" href="{escaped_url}">Open Original Page &nearr;</a>
         {ask_button_html}
+        {close_button_html}
       </div>
     </header>
     <article>
       {body_html}
     </article>
   </main>
-  {ask_script_html}
+  {actions_script_html}
 </body>
 </html>
 "#,

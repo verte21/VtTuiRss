@@ -1,6 +1,8 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use chrono::Utc;
+use tokio::sync::Mutex;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinSet;
 use vt_rss_core::discovery::FeedFetcher;
@@ -45,6 +47,7 @@ pub enum WorkerCommand {
         theme: ReaderTheme,
     },
     SetActiveAgent(DetectedAgent),
+    ClosePopup,
     AttachAgentToDocument {
         agent: DetectedAgent,
         document: Box<ReaderDocument>,
@@ -90,6 +93,7 @@ pub fn spawn_worker(
     mut active_agent: Option<DetectedAgent>,
     mut cmd_rx: UnboundedReceiver<WorkerCommand>,
     mut ask_rx: UnboundedReceiver<ReaderDocument>,
+    mut close_rx: UnboundedReceiver<String>,
     event_tx: UnboundedSender<WorkerEvent>,
 ) {
     tokio::spawn(async move {
@@ -100,9 +104,23 @@ pub fn spawn_worker(
         let reader = ArticleReader::new(fetcher.client().clone());
         let terminal_browser = TerminalBrowser::detect();
         let agent_context_root = data_dir.join("agent-context");
+        let popup_layer: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
         loop {
             tokio::select! {
+                Some(_closed_key) = close_rx.recv() => {
+                    let popup_layer = Arc::clone(&popup_layer);
+                    let tx = event_tx.clone();
+                    tokio::spawn(async move {
+                        let existing = popup_layer.lock().await.take();
+                        if let Some(layer_id) = existing {
+                            let _ = TerminalBrowser::close_rex_layer(&layer_id).await;
+                            let _ = tx.send(WorkerEvent::BrowserOpened {
+                                label: "Closed popup".to_string(),
+                            });
+                        }
+                    });
+                }
                 Some(doc_from_page) = ask_rx.recv() => {
                     if let Some(agent) = active_agent.clone() {
                         spawn_agent_attachment(
@@ -125,6 +143,20 @@ pub fn spawn_worker(
                     match command {
                         WorkerCommand::SetActiveAgent(agent) => {
                             active_agent = Some(agent);
+                        }
+
+                        WorkerCommand::ClosePopup => {
+                            let popup_layer = Arc::clone(&popup_layer);
+                            let tx = event_tx.clone();
+                            tokio::spawn(async move {
+                                let existing = popup_layer.lock().await.take();
+                                if let Some(layer_id) = existing {
+                                    let _ = TerminalBrowser::close_rex_layer(&layer_id).await;
+                                    let _ = tx.send(WorkerEvent::BrowserOpened {
+                                        label: "Closed popup".to_string(),
+                                    });
+                                }
+                            });
                         }
 
                         WorkerCommand::AddFeed { url, folder } => {
@@ -235,6 +267,7 @@ pub fn spawn_worker(
                             let db_path = db_path.clone();
                             let browser = terminal_browser.clone();
                             let server = reader_server.clone();
+                            let popup_layer = Arc::clone(&popup_layer);
                             let agent_label = active_agent.as_ref().map(|a| a.id);
                             let tx = event_tx.clone();
                             tokio::spawn(async move {
@@ -316,6 +349,14 @@ pub fn spawn_worker(
                                     && let Some(server) = server
                                 {
                                     let use_live = looks_like_skeleton_reader_html(&document);
+                                    let is_popup = target == OpenTarget::FloatingPopup;
+                                    if is_popup {
+                                        let prev = popup_layer.lock().await.take();
+                                        if let Some(prev_id) = prev {
+                                            let _ = TerminalBrowser::close_rex_layer(&prev_id).await;
+                                        }
+                                    }
+
                                     let (open_url, status_label) = if use_live {
                                         (
                                             document.url.clone(),
@@ -330,6 +371,7 @@ pub fn spawn_worker(
                                             &document,
                                             theme,
                                             agent_label,
+                                            is_popup,
                                         );
                                         (
                                             local_url,
@@ -343,7 +385,10 @@ pub fn spawn_worker(
                                     };
 
                                     match browser.open_url(&open_url, target, &document.title).await {
-                                        Ok(()) => {
+                                        Ok(maybe_layer) => {
+                                            if let Some(layer_id) = maybe_layer {
+                                                *popup_layer.lock().await = Some(layer_id);
+                                            }
                                             let _ = tx.send(WorkerEvent::BrowserOpened {
                                                 label: status_label,
                                             });
@@ -363,6 +408,7 @@ pub fn spawn_worker(
 
                         WorkerCommand::OpenLiveInTerminalBrowser { url, title, target } => {
                             let browser = terminal_browser.clone();
+                            let popup_layer = Arc::clone(&popup_layer);
                             let tx = event_tx.clone();
                             tokio::spawn(async move {
                                 let Some(browser) = browser else {
@@ -371,8 +417,17 @@ pub fn spawn_worker(
                                     ));
                                     return;
                                 };
+                                if target == OpenTarget::FloatingPopup {
+                                    let prev = popup_layer.lock().await.take();
+                                    if let Some(prev_id) = prev {
+                                        let _ = TerminalBrowser::close_rex_layer(&prev_id).await;
+                                    }
+                                }
                                 match browser.open_url(&url, target, &title).await {
-                                    Ok(()) => {
+                                    Ok(maybe_layer) => {
+                                        if let Some(layer_id) = maybe_layer {
+                                            *popup_layer.lock().await = Some(layer_id);
+                                        }
                                         let _ = tx.send(WorkerEvent::BrowserOpened {
                                             label: format!("Live ({}): {title}", target.label()),
                                         });
@@ -396,7 +451,8 @@ pub fn spawn_worker(
                                 if looks_like_skeleton_reader_html(&document) {
                                     return;
                                 }
-                                let local_url = server.publish_document(&document, theme, agent_label);
+                                let local_url =
+                                    server.publish_document(&document, theme, agent_label, false);
                                 match browser.reload_current_tab_if_open(&local_url).await {
                                     Ok(true) => {
                                         let _ = tx.send(WorkerEvent::BrowserOpened {

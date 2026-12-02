@@ -79,8 +79,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let has_terminal_browser = browser::TerminalBrowser::detect().is_some();
     let detected_agents = agents::detect_installed_agents();
     let (ask_tx, ask_rx) = mpsc::unbounded_channel();
+    let (close_tx, close_rx) = mpsc::unbounded_channel();
     let reader_server = if has_terminal_browser {
-        LocalReaderServer::start(ask_tx).await.ok()
+        LocalReaderServer::start(ask_tx, close_tx).await.ok()
     } else {
         None
     };
@@ -98,6 +99,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         initial_agent,
         cmd_rx,
         ask_rx,
+        close_rx,
         event_tx,
     );
 

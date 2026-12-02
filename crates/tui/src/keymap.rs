@@ -41,6 +41,8 @@ pub fn handle_key_event(
                 let _ = app.reload_articles();
                 app.preview_selected_article();
                 app.status_message = "Cleared search".to_string();
+            } else {
+                let _ = cmd_tx.send(WorkerCommand::ClosePopup);
             }
         }
         KeyCode::Char('?') => {

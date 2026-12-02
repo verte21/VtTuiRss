@@ -21,7 +21,10 @@ pub struct LocalReaderServer {
 }
 
 impl LocalReaderServer {
-    pub async fn start(ask_tx: UnboundedSender<ReaderDocument>) -> std::io::Result<Self> {
+    pub async fn start(
+        ask_tx: UnboundedSender<ReaderDocument>,
+        close_tx: UnboundedSender<String>,
+    ) -> std::io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let pages: Arc<RwLock<HashMap<String, PublishedPage>>> =
@@ -32,6 +35,7 @@ impl LocalReaderServer {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let pages = Arc::clone(&pages_task);
                 let ask_tx = ask_tx.clone();
+                let close_tx = close_tx.clone();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     let Ok(n) = stream.read(&mut buf).await else {
@@ -41,6 +45,20 @@ impl LocalReaderServer {
                     let mut parts = request.lines().next().unwrap_or("").split_whitespace();
                     let method = parts.next().unwrap_or("GET");
                     let path = parts.next().unwrap_or("/");
+
+                    if method == "POST"
+                        && let Some(key) = path.strip_prefix("/close/")
+                    {
+                        let _ = close_tx.send(key.to_string());
+                        let body = r#"{"ok":true}"#;
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                        return;
+                    }
 
                     if method == "POST"
                         && let Some(key) = path.strip_prefix("/ask/")
@@ -100,13 +118,21 @@ impl LocalReaderServer {
         doc: &ReaderDocument,
         theme: ReaderTheme,
         agent_label: Option<&str>,
+        is_popup: bool,
     ) -> String {
         let mut hasher = DefaultHasher::new();
         doc.url.hash(&mut hasher);
         let key = format!("{:016x}", hasher.finish());
 
         let ask_endpoint = agent_label.map(|_| format!("/ask/{key}"));
-        let html = render_reader_html_with_actions(doc, theme, ask_endpoint.as_deref(), agent_label);
+        let close_endpoint = is_popup.then(|| format!("/close/{key}"));
+        let html = render_reader_html_with_actions(
+            doc,
+            theme,
+            ask_endpoint.as_deref(),
+            agent_label,
+            close_endpoint.as_deref(),
+        );
 
         if let Ok(mut guard) = self.pages.write() {
             guard.insert(
