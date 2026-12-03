@@ -107,7 +107,6 @@ pub async fn open_agent_side_pane(
     }
 
     let resolved_anchor = anchor_block_id.or_else(|| std::env::var("REX_BLOCK").ok());
-    let window_id = current_rex_window_id(&rex_bin, &session_id, resolved_anchor.as_deref()).await;
     let label = format!("AI: {}", agent.id);
     let path_prepend: Vec<String> = agent
         .binary
@@ -133,13 +132,10 @@ pub async fn open_agent_side_pane(
         }
     });
 
-    if let Some(obj) = payload.as_object_mut() {
-        if let Some(anchor) = resolved_anchor {
-            obj.insert("anchor_id".to_string(), serde_json::Value::String(anchor));
-        }
-        if let Some(wid) = window_id {
-            obj.insert("window_id".to_string(), serde_json::Value::String(wid));
-        }
+    if let Some(anchor) = resolved_anchor
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("anchor_id".to_string(), serde_json::Value::String(anchor));
     }
 
     let payload_str = payload.to_string();
@@ -276,31 +272,6 @@ async fn focus_block(rex_bin: &Path, session_id: &str, block_id: &str) {
         .stderr(Stdio::null())
         .output()
         .await;
-}
-
-async fn current_rex_window_id(
-    rex_bin: &Path,
-    session_id: &str,
-    block_id: Option<&str>,
-) -> Option<String> {
-    let bid = block_id?;
-    let output = Command::new(rex_bin)
-        .args(["block", "inspect", "-s", session_id, bid, "--json"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .await
-        .ok()?;
-
-    if !output.status.success() {
-        return None;
-    }
-    let parsed = serde_json::from_slice::<serde_json::Value>(&output.stdout).ok()?;
-    parsed
-        .pointer("/block/window_id")
-        .and_then(|v| v.as_str())
-        .map(ToString::to_string)
 }
 
 fn find_binary(binary_name: &str, extra_paths: &[&str]) -> Option<PathBuf> {
