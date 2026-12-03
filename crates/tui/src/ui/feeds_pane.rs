@@ -1,8 +1,8 @@
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, ListState, Padding};
+use ratatui::widgets::{Block, List, ListItem, ListState, Padding, Paragraph};
 
 use crate::app::{AppState, FeedSidebarItem, Pane};
 use crate::ui::palette::UiPalette;
@@ -10,14 +10,38 @@ use crate::ui::truncate_with_ellipsis;
 
 pub fn render(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rect) {
     let is_focused = app.active_pane == Pane::Feeds;
-    let border_color = if is_focused {
-        p.border_focused
-    } else {
-        p.border
-    };
-    let title_color = if is_focused { p.accent } else { p.text_muted };
+    frame.render_widget(
+        Block::default().style(Style::default().bg(p.sidebar_bg)),
+        area,
+    );
 
-    let inner_width = area.width.saturating_sub(6) as usize;
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(2), Constraint::Min(1)])
+        .split(area);
+
+    let feed_count = app
+        .sidebar_items
+        .iter()
+        .filter(|i| matches!(i, FeedSidebarItem::Feed(_)))
+        .count();
+
+    let header_line = Line::from(vec![
+        Span::styled(
+            "  FEEDS",
+            Style::default()
+                .fg(if is_focused { p.accent } else { p.text_muted })
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!("  {feed_count}"), Style::default().fg(p.text_dim)),
+    ]);
+    frame.render_widget(
+        Paragraph::new(vec![Line::default(), header_line])
+            .style(Style::default().bg(p.sidebar_bg)),
+        sections[0],
+    );
+
+    let inner_width = area.width.saturating_sub(4) as usize;
 
     let items: Vec<ListItem> = app
         .sidebar_items
@@ -54,8 +78,8 @@ pub fn render(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rect) {
                     p,
                 ),
                 FeedSidebarItem::Feed(feed) => format_sidebar_row(
-                    "▸",
-                    p.text_dim,
+                    "›",
+                    p.text_muted,
                     &feed.title,
                     feed.unread_count,
                     inner_width,
@@ -66,26 +90,11 @@ pub fn render(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rect) {
         })
         .collect();
 
-    let feed_count = app
-        .sidebar_items
-        .iter()
-        .filter(|i| matches!(i, FeedSidebarItem::Feed(_)))
-        .count();
-
     let list = List::new(items)
         .block(
             Block::default()
-                .title(Span::styled(
-                    format!(" Feeds · {feed_count} "),
-                    Style::default()
-                        .fg(title_color)
-                        .add_modifier(Modifier::BOLD),
-                ))
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(border_color))
                 .padding(Padding::new(1, 1, 1, 0))
-                .style(Style::default().bg(p.bg)),
+                .style(Style::default().bg(p.sidebar_bg)),
         )
         .highlight_style(
             Style::default()
@@ -93,14 +102,14 @@ pub fn render(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rect) {
                 .fg(p.text)
                 .add_modifier(Modifier::BOLD),
         )
-        .highlight_symbol("▎");
+        .highlight_symbol("┃");
 
     let mut state = ListState::default();
     if !app.sidebar_items.is_empty() {
         state.select(Some(app.selected_sidebar_idx));
     }
 
-    frame.render_stateful_widget(list, area, &mut state);
+    frame.render_stateful_widget(list, sections[1], &mut state);
 }
 
 fn format_sidebar_row(
@@ -118,19 +127,17 @@ fn format_sidebar_row(
         String::new()
     };
 
-    let reserved = 3 + count_str.len() + if count > 0 { 2 } else { 0 };
-    let max_label = width.saturating_sub(reserved).max(6);
+    let badge_w = if count > 0 { count_str.len() + 2 } else { 0 };
+    let max_label = width.saturating_sub(3 + badge_w).max(6);
     let trimmed_label = truncate_with_ellipsis(label, max_label);
     let label_len = trimmed_label.chars().count();
-    let pad = width
-        .saturating_sub(2 + label_len + count_str.len() + if count > 0 { 1 } else { 0 })
-        .max(1);
+    let pad = width.saturating_sub(2 + label_len + badge_w).max(1);
 
     let mut spans = vec![
-        Span::styled(format!("{icon} "), Style::default().fg(icon_color)),
+        Span::styled(format!(" {icon} "), Style::default().fg(icon_color)),
         Span::styled(
             trimmed_label,
-            Style::default().fg(if is_selected { p.text } else { p.text_muted }),
+            Style::default().fg(if is_selected { p.text } else { p.text_read }),
         ),
         Span::raw(" ".repeat(pad)),
     ];

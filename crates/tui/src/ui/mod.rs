@@ -10,7 +10,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 
-use crate::app::{AppState, ModalState};
+use crate::app::{AppState, ModalState, Pane};
 use crate::ui::palette::UiPalette;
 
 pub fn render(frame: &mut Frame, app: &AppState) {
@@ -91,11 +91,13 @@ fn render_top_bar(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rect) 
         ));
         right_spans.push(Span::raw(" "));
     }
-    right_spans.push(Span::styled(
-        format!(" ◐ {} ", app.reader_theme.label()),
-        Style::default().fg(p.text_muted).bg(p.surface_alt),
-    ));
-    right_spans.push(Span::raw(" "));
+    if area.width >= 72 {
+        right_spans.push(Span::styled(
+            format!(" ◐ {} ", app.reader_theme.label()),
+            Style::default().fg(p.text_muted).bg(p.surface_alt),
+        ));
+        right_spans.push(Span::raw(" "));
+    }
 
     let right_width = right_spans
         .iter()
@@ -104,7 +106,10 @@ fn render_top_bar(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rect) 
 
     let split = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(16), Constraint::Length(right_width.min(area.width))])
+        .constraints([
+            Constraint::Min(14),
+            Constraint::Length(right_width.min(area.width)),
+        ])
         .split(area);
 
     frame.render_widget(
@@ -123,23 +128,43 @@ fn render_body(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rect) {
         return;
     }
 
-    let feeds_pct = if area.width >= 130 {
-        22
-    } else if area.width >= 95 {
-        26
+    let hide_sidebar = area.width < 66 && app.active_pane == Pane::Articles;
+    if hide_sidebar {
+        articles_pane::render(frame, app, p, area);
+        return;
+    }
+
+    let sidebar_width = if area.width >= 130 {
+        28
+    } else if area.width >= 90 {
+        24
     } else {
-        30
+        20
     };
 
     let panes = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Percentage(feeds_pct),
-            Constraint::Percentage(100 - feeds_pct),
+            Constraint::Length(sidebar_width),
+            Constraint::Length(1),
+            Constraint::Min(20),
         ])
         .split(area);
+
     feeds_pane::render(frame, app, p, panes[0]);
-    articles_pane::render(frame, app, p, panes[1]);
+    render_vertical_hairline(frame, p, panes[1], app.active_pane == Pane::Feeds);
+    articles_pane::render(frame, app, p, panes[2]);
+}
+
+fn render_vertical_hairline(frame: &mut Frame, p: &UiPalette, area: Rect, highlight: bool) {
+    let color = if highlight { p.accent } else { p.border };
+    let lines: Vec<Line> = (0..area.height)
+        .map(|_| Line::from(Span::styled("│", Style::default().fg(color))))
+        .collect();
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(p.bg)),
+        area,
+    );
 }
 
 fn render_status_line(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rect) {
@@ -175,7 +200,7 @@ fn render_keycap_bar(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rec
             ("j/k", "scroll"),
             ("f", "link"),
             ("H/L", "history"),
-            ("c", "ask AI"),
+            ("c", "AI"),
             ("b", "live"),
             ("T", "theme"),
             ("Esc", "back"),
@@ -196,10 +221,9 @@ fn render_keycap_bar(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rec
     } else {
         vec![
             ("Enter", "open"),
-            ("t", "tab"),
             ("p", "popup"),
-            ("M", "mode"),
             ("c", "AI"),
+            ("M", "mode"),
             ("T", "theme"),
             ("?", "help"),
         ]

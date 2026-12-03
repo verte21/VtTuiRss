@@ -1,23 +1,69 @@
 use chrono::{DateTime, Utc};
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, ListState, Padding};
+use ratatui::widgets::{Block, List, ListItem, ListState, Padding, Paragraph};
 
-use crate::app::{AppState, Pane};
+use crate::app::{AppState, FeedSidebarItem, Pane};
 use crate::ui::palette::UiPalette;
 use crate::ui::truncate_with_ellipsis;
 
 pub fn render(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rect) {
     let is_focused = app.active_pane == Pane::Articles;
-    let border_color = if is_focused {
-        p.border_focused
-    } else {
-        p.border
+    frame.render_widget(Block::default().style(Style::default().bg(p.bg)), area);
+
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(1)])
+        .split(area);
+
+    let view_name = match &app.active_search {
+        Some(q) => format!("Search “{q}”"),
+        None => match app.sidebar_items.get(app.selected_sidebar_idx) {
+            Some(FeedSidebarItem::All { .. }) | None => "All Articles".to_string(),
+            Some(FeedSidebarItem::Unread { .. }) => "Unread".to_string(),
+            Some(FeedSidebarItem::Starred { .. }) => "Starred".to_string(),
+            Some(FeedSidebarItem::Feed(feed)) => feed.title.clone(),
+        },
     };
-    let title_color = if is_focused { p.accent } else { p.text_muted };
-    let inner_width = area.width.saturating_sub(6) as usize;
+
+    let header_rule_len = area.width.saturating_sub(4) as usize;
+    let header_lines = vec![
+        Line::default(),
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                view_name,
+                Style::default()
+                    .fg(if is_focused { p.text } else { p.text_read })
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                format!(" {} ", app.articles.len()),
+                Style::default()
+                    .fg(if is_focused { p.accent_fg } else { p.text_muted })
+                    .bg(if is_focused { p.accent } else { p.surface_alt })
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                "─".repeat(header_rule_len),
+                Style::default().fg(p.divider),
+            ),
+        ]),
+    ];
+
+    frame.render_widget(
+        Paragraph::new(header_lines).style(Style::default().bg(p.bg)),
+        sections[0],
+    );
+
+    let content_width = area.width.saturating_sub(5) as usize;
+    let divider_line = "─".repeat(content_width.saturating_sub(1));
 
     let items: Vec<ListItem> = app
         .articles
@@ -25,89 +71,112 @@ pub fn render(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rect) {
         .enumerate()
         .map(|(idx, article)| {
             let is_selected = idx == app.selected_article_idx;
-            let unread_dot = if article.is_read {
-                Span::styled("  ", Style::default())
+            let row_bg = if is_selected { p.selection_bg } else { p.bg };
+
+            let left_bar = if is_selected {
+                Span::styled("┃ ", Style::default().fg(p.accent).bg(row_bg))
+            } else if !article.is_read {
+                Span::styled("● ", Style::default().fg(p.accent).bg(row_bg))
             } else {
-                Span::styled("● ", Style::default().fg(p.accent))
+                Span::styled("  ", Style::default().bg(row_bg))
             };
+
             let star = if article.is_starred {
-                Span::styled("★ ", Style::default().fg(p.warn))
+                Span::styled("★ ", Style::default().fg(p.warn).bg(row_bg))
             } else {
-                Span::raw("")
+                Span::styled("", Style::default().bg(row_bg))
             };
 
-            let title_style = if article.is_read && !is_selected {
-                Style::default().fg(p.text_muted)
+            let title_fg = if is_selected || !article.is_read {
+                p.text
             } else {
+                p.text_read
+            };
+            let title_style = if is_selected || !article.is_read {
                 Style::default()
-                    .fg(p.text)
+                    .fg(title_fg)
+                    .bg(row_bg)
                     .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(title_fg).bg(row_bg)
             };
-
-            let age = article
-                .published_at
-                .map(format_relative_age)
-                .unwrap_or_else(|| "   ".to_string());
 
             let prefix_len = 2 + if article.is_starred { 2 } else { 0 };
-            let max_title = inner_width
-                .saturating_sub(prefix_len + age.len() + 2)
-                .max(12);
+            let max_title = content_width.saturating_sub(prefix_len + 1).max(14);
             let display_title = truncate_with_ellipsis(&article.title, max_title);
-            let pad = inner_width
-                .saturating_sub(prefix_len + display_title.chars().count() + age.len())
-                .max(1);
+            let title_pad = content_width
+                .saturating_sub(prefix_len + display_title.chars().count())
+                .max(0);
 
-            let host = extract_host(&article.url);
-            let meta = match host {
-                Some(domain) => format!("  {}  ·  {domain}", article.feed_title),
-                None => format!("  {}", article.feed_title),
+            let domain = extract_host(&article.url);
+            let age = article.published_at.map(format_relative_age);
+
+            let mut meta_spans: Vec<Span<'static>> = vec![if is_selected {
+                Span::styled("┃ ", Style::default().fg(p.accent).bg(row_bg))
+            } else {
+                Span::styled("  ", Style::default().bg(row_bg))
+            }];
+
+            let mut used_meta = 2usize;
+            if let Some(host) = domain {
+                let chip = format!(" {host} ");
+                used_meta += chip.chars().count();
+                meta_spans.push(Span::styled(
+                    chip,
+                    Style::default()
+                        .fg(if is_selected { p.accent } else { p.secondary })
+                        .bg(if is_selected { p.surface } else { p.surface_alt }),
+                ));
+                meta_spans.push(Span::styled(" ", Style::default().bg(row_bg)));
+                used_meta += 1;
+            }
+
+            let tail = match age {
+                Some(a) => format!("{} · {a}", article.feed_title),
+                None => article.feed_title.clone(),
             };
-            let display_meta = truncate_with_ellipsis(&meta, inner_width);
+            let max_tail = content_width.saturating_sub(used_meta + 1);
+            let trimmed_tail = truncate_with_ellipsis(&tail, max_tail);
+            used_meta += trimmed_tail.chars().count();
+            meta_spans.push(Span::styled(
+                trimmed_tail,
+                Style::default().fg(p.text_muted).bg(row_bg),
+            ));
+
+            let meta_pad = content_width.saturating_sub(used_meta);
+            if meta_pad > 0 {
+                meta_spans.push(Span::styled(" ".repeat(meta_pad), Style::default().bg(row_bg)));
+            }
 
             ListItem::new(vec![
                 Line::from(vec![
-                    unread_dot,
+                    left_bar,
                     star,
                     Span::styled(display_title, title_style),
-                    Span::raw(" ".repeat(pad)),
-                    Span::styled(age, Style::default().fg(p.text_dim)),
+                    Span::styled(" ".repeat(title_pad), Style::default().bg(row_bg)),
                 ]),
-                Line::from(Span::styled(display_meta, Style::default().fg(p.text_dim))),
-                Line::default(),
+                Line::from(meta_spans),
+                Line::from(Span::styled(
+                    format!(" {divider_line}"),
+                    Style::default().fg(p.divider).bg(p.bg),
+                )),
             ])
         })
         .collect();
 
-    let header = match &app.active_search {
-        Some(q) => format!(" Search \"{q}\" · {} ", app.articles.len()),
-        None => format!(" Articles · {} ", app.articles.len()),
-    };
-
     let list = List::new(items)
         .block(
             Block::default()
-                .title(Span::styled(
-                    header,
-                    Style::default()
-                        .fg(title_color)
-                        .add_modifier(Modifier::BOLD),
-                ))
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(border_color))
-                .padding(Padding::new(1, 1, 1, 0))
+                .padding(Padding::new(1, 1, 0, 0))
                 .style(Style::default().bg(p.bg)),
-        )
-        .highlight_style(Style::default().bg(p.selection_bg))
-        .highlight_symbol("▎");
+        );
 
     let mut state = ListState::default();
     if !app.articles.is_empty() {
         state.select(Some(app.selected_article_idx));
     }
 
-    frame.render_stateful_widget(list, area, &mut state);
+    frame.render_stateful_widget(list, sections[1], &mut state);
 }
 
 fn format_relative_age(dt: DateTime<Utc>) -> String {
