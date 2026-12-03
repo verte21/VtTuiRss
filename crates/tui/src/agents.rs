@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use tokio::process::Command;
 
@@ -86,25 +87,28 @@ pub fn detect_installed_agents() -> Vec<DetectedAgent> {
     found
 }
 
-pub async fn launch_agent_popup(
+pub async fn open_agent_side_pane(
     agent: &DetectedAgent,
-    title: &str,
     url: &str,
-) -> Result<(), String> {
+    anchor_block_id: Option<String>,
+    existing_agent_block: Option<String>,
+) -> Result<String, String> {
     let rex_bin = find_binary("rex", &["/opt/homebrew/bin/rex", "/usr/local/bin/rex"])
         .ok_or_else(|| "rex CLI not found on PATH".to_string())?;
     let session_id = std::env::var("REX_SESSION")
-        .map_err(|_| "REX_SESSION not set — floating agent window requires Rex".to_string())?;
+        .map_err(|_| "REX_SESSION not set — docked agent pane requires Rex".to_string())?;
 
-    let prompt = format!(
-        "I am reading \"{}\" ({}). Open/read this page as context for my questions and reply in one short line when ready.",
-        title.replace('"', "'"),
-        url
-    );
+    if let Some(existing_id) = existing_agent_block
+        && block_exists(&rex_bin, &session_id, &existing_id).await
+    {
+        focus_block(&rex_bin, &session_id, &existing_id).await;
+        send_text_to_block(&rex_bin, &session_id, &existing_id, &format!("{url} ")).await?;
+        return Ok(existing_id);
+    }
 
-    let command = build_agent_command(agent, &prompt);
-    let window_id = current_rex_window_id(&rex_bin, &session_id).await;
-    let label = format!("AI: {}", agent.name);
+    let resolved_anchor = anchor_block_id.or_else(|| std::env::var("REX_BLOCK").ok());
+    let window_id = current_rex_window_id(&rex_bin, &session_id, resolved_anchor.as_deref()).await;
+    let label = format!("AI: {}", agent.id);
     let path_prepend: Vec<String> = agent
         .binary
         .parent()
@@ -112,7 +116,9 @@ pub async fn launch_agent_popup(
         .unwrap_or_default();
 
     let mut payload = serde_json::json!({
-        "bounds": [0.46, 0.08, 0.50, 0.84],
+        "direction": "horizontal",
+        "side": "after",
+        "ratio": 0.65,
         "focus": true,
         "layout": {
             "block": {
@@ -121,16 +127,19 @@ pub async fn launch_agent_popup(
                 "options": {
                     "shell": "none",
                     "path_prepend": path_prepend,
-                    "command": command
+                    "command": [agent.binary.to_string_lossy().to_string()]
                 }
             }
         }
     });
 
-    if let Some(wid) = window_id
-        && let Some(obj) = payload.as_object_mut()
-    {
-        obj.insert("window_id".to_string(), serde_json::Value::String(wid));
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(anchor) = resolved_anchor {
+            obj.insert("anchor_id".to_string(), serde_json::Value::String(anchor));
+        }
+        if let Some(wid) = window_id {
+            obj.insert("window_id".to_string(), serde_json::Value::String(wid));
+        }
     }
 
     let payload_str = payload.to_string();
@@ -140,7 +149,7 @@ pub async fn launch_agent_popup(
             "call",
             "-s",
             &session_id,
-            "session.new_layer",
+            "session.new_split",
             &payload_str,
         ])
         .stdin(Stdio::null())
@@ -148,35 +157,135 @@ pub async fn launch_agent_popup(
         .stderr(Stdio::piped())
         .output()
         .await
-        .map_err(|err| format!("failed to launch agent window: {err}"))?;
+        .map_err(|err| format!("failed to split agent pane: {err}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("rex new_split exited with {}", output.status)
+        } else {
+            stderr
+        });
+    }
+
+    let block_id = serde_json::from_slice::<serde_json::Value>(&output.stdout)
+        .ok()
+        .and_then(|v| {
+            v.pointer("/block_ids/0")
+                .and_then(|id| id.as_str())
+                .map(ToString::to_string)
+        })
+        .ok_or_else(|| "rex new_split did not return a block_id".to_string())?;
+
+    let prefill = format!("{url} ");
+    let rex_for_send = rex_bin.clone();
+    let session_for_send = session_id.clone();
+    let block_for_send = block_id.clone();
+    tokio::spawn(async move {
+        wait_for_agent_prompt(&rex_for_send, &session_for_send, &block_for_send).await;
+        let _ = send_text_to_block(&rex_for_send, &session_for_send, &block_for_send, &prefill)
+            .await;
+    });
+
+    Ok(block_id)
+}
+
+async fn wait_for_agent_prompt(rex_bin: &Path, session_id: &str, block_id: &str) {
+    for _ in 0..28 {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let output = Command::new(rex_bin)
+            .args(["capture", "-s", session_id, "-b", block_id, "--trim"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .await;
+
+        let Ok(out) = output else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let ready = text.lines().count() >= 3
+            && (text.contains('>')
+                || text.contains('❯')
+                || text.contains("Ask")
+                || text.contains("Type")
+                || text.contains("mode")
+                || text.contains("ctrl+"));
+        if ready {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            return;
+        }
+    }
+}
+
+async fn send_text_to_block(
+    rex_bin: &Path,
+    session_id: &str,
+    block_id: &str,
+    text: &str,
+) -> Result<(), String> {
+    let output = Command::new(rex_bin)
+        .args(["send", "-s", session_id, "-b", block_id, text])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|err| format!("failed to paste URL into agent pane: {err}"))?;
 
     if output.status.success() {
         Ok(())
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         Err(if stderr.is_empty() {
-            format!("rex agent popup exited with {}", output.status)
+            format!("rex send exited with {}", output.status)
         } else {
             stderr
         })
     }
 }
 
-fn build_agent_command(agent: &DetectedAgent, prompt: &str) -> Vec<String> {
-    let bin = agent.binary.to_string_lossy().to_string();
-    match agent.id {
-        "agy" | "gemini" => vec![bin, "--prompt-interactive".to_string(), prompt.to_string()],
-        "opencode" | "opencode2" => vec![bin, "--prompt".to_string(), prompt.to_string()],
-        "claude" | "codex" => vec![bin, prompt.to_string()],
-        "aider" => vec![bin, "--message".to_string(), prompt.to_string()],
-        _ => vec![bin, prompt.to_string()],
-    }
+async fn block_exists(rex_bin: &Path, session_id: &str, block_id: &str) -> bool {
+    Command::new(rex_bin)
+        .args(["block", "inspect", "-s", session_id, block_id, "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .is_ok_and(|s| s.success())
 }
 
-async fn current_rex_window_id(rex_bin: &Path, session_id: &str) -> Option<String> {
-    let block_id = std::env::var("REX_BLOCK").ok()?;
+async fn focus_block(rex_bin: &Path, session_id: &str, block_id: &str) {
+    let payload = serde_json::json!({ "block_id": block_id }).to_string();
+    let _ = Command::new(rex_bin)
+        .args([
+            "api",
+            "call",
+            "-s",
+            session_id,
+            "session.focus_block",
+            &payload,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .await;
+}
+
+async fn current_rex_window_id(
+    rex_bin: &Path,
+    session_id: &str,
+    block_id: Option<&str>,
+) -> Option<String> {
+    let bid = block_id?;
     let output = Command::new(rex_bin)
-        .args(["block", "inspect", "-s", session_id, &block_id, "--json"])
+        .args(["block", "inspect", "-s", session_id, bid, "--json"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

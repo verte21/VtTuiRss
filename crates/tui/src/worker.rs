@@ -14,7 +14,7 @@ use vt_rss_core::reader::{
 };
 use vt_rss_core::storage::FeedRepository;
 
-use crate::agents::{DetectedAgent, launch_agent_popup};
+use crate::agents::{DetectedAgent, open_agent_side_pane};
 use crate::browser::{OpenTarget, TerminalBrowser};
 use crate::reader_server::LocalReaderServer;
 
@@ -96,6 +96,7 @@ pub fn spawn_worker(
         let reader = ArticleReader::new(fetcher.client().clone());
         let terminal_browser = TerminalBrowser::detect();
         let popup_layer: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let agent_block: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
         loop {
             tokio::select! {
@@ -118,6 +119,8 @@ pub fn spawn_worker(
                             agent,
                             doc_from_page.title,
                             doc_from_page.url,
+                            terminal_browser.clone(),
+                            Arc::clone(&agent_block),
                             event_tx.clone(),
                         );
                     } else {
@@ -458,7 +461,14 @@ pub fn spawn_worker(
                         }
 
                         WorkerCommand::AttachAgentToUrl { agent, title, url } => {
-                            spawn_agent_attachment(agent, title, url, event_tx.clone());
+                            spawn_agent_attachment(
+                                agent,
+                                title,
+                                url,
+                                terminal_browser.clone(),
+                                Arc::clone(&agent_block),
+                                event_tx.clone(),
+                            );
                         }
                     }
                 }
@@ -471,11 +481,20 @@ fn spawn_agent_attachment(
     agent: DetectedAgent,
     title: String,
     url: String,
+    browser: Option<TerminalBrowser>,
+    agent_block: Arc<Mutex<Option<String>>>,
     tx: UnboundedSender<WorkerEvent>,
 ) {
     tokio::spawn(async move {
-        match launch_agent_popup(&agent, &title, &url).await {
-            Ok(()) => {
+        let anchor_block = match browser {
+            Some(ref tb) => tb.current_tab_browser_block_id().await,
+            None => None,
+        };
+        let existing_block = agent_block.lock().await.clone();
+
+        match open_agent_side_pane(&agent, &url, anchor_block, existing_block).await {
+            Ok(block_id) => {
+                *agent_block.lock().await = Some(block_id);
                 let _ = tx.send(WorkerEvent::BrowserOpened {
                     label: format!("Attached {} → {title}", agent.name),
                 });

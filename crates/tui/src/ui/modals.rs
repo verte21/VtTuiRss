@@ -278,7 +278,7 @@ pub fn render_modal(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rect
 
             lines.push(Line::default());
             lines.push(Line::from(Span::styled(
-                "Opens agent with article URL in a floating Rex window  ·  'c' reuses default  ·  Esc cancel",
+                "Docks a slim right-side agent pane with URL pre-filled  ·  'c' opens/reuses  ·  Esc cancel",
                 Style::default().fg(p.text_dim),
             )));
 

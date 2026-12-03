@@ -28,7 +28,7 @@ cargo run --release -p vt-rss-tui -- export subscriptions.opml --format opml
 | `Enter` / `t` / `p` / `w` | Open article (using your **Default Open Mode**) in split / new browser tab / floating Rex popup / new Rex window |
 | `M` | **Default Open Mode Picker** (`Reader Mode`, `Full Page`, `Text Only` — persisted to SQLite) |
 | `b` / `B` / `P` | Override: live webpage in split / new browser tab / floating Rex popup |
-| `c` / `C` | **Ask AI Agent** — launches your default agent in a floating Rex window with the opened article URL / pick default agent |
+| `c` / `C` | **Ask AI Agent** — docks a slim right-side pane beside the article with the URL pre-filled in the prompt / pick default agent |
 | `T` | **Theme Picker** (`Midnight`, `Catppuccin Mocha`, `Gruvbox Dark`, `Tokyo Night`, `Sepia Paper`, `Clean Light` — syncs TUI + Reader Mode) |
 | `z` | Override: built-in Full-Screen TUI text reader (~88-col centered) |
 | `f` | Follow numbered link `[1]`, `[2]` inside Reader Mode |

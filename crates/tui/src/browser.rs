@@ -119,6 +119,38 @@ impl TerminalBrowser {
         Ok(true)
     }
 
+    pub async fn current_tab_browser_block_id(&self) -> Option<String> {
+        let output = Command::new(&self.binary)
+            .args(["ls", "--json"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .await
+            .ok()?;
+
+        if !output.status.success() {
+            return None;
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let json_start = stdout.find('{')?;
+        let parsed = serde_json::from_str::<serde_json::Value>(&stdout[json_start..]).ok()?;
+        let browsers = parsed.get("browsers")?.as_array()?;
+
+        browsers
+            .iter()
+            .find(|b| {
+                b.get("inCurrentTab")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true)
+            })
+            .or_else(|| browsers.first())
+            .and_then(|b| b.pointer("/pane/pane"))
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string)
+    }
+
     async fn open_in_split_reuse(&self, url: &str) -> Result<(), String> {
         if let Some(browser_key) = self.current_tab_browser_key().await
             && self.navigate_existing_tab(&browser_key, url).await.is_ok()
