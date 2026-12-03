@@ -143,9 +143,8 @@ impl TerminalBrowser {
             .find(|b| {
                 b.get("inCurrentTab")
                     .and_then(|v| v.as_bool())
-                    .unwrap_or(true)
+                    .unwrap_or(false)
             })
-            .or_else(|| browsers.first())
             .and_then(|b| b.pointer("/pane/pane"))
             .and_then(|v| v.as_str())
             .map(ToString::to_string)

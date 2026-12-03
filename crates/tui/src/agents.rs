@@ -90,7 +90,7 @@ pub fn detect_installed_agents() -> Vec<DetectedAgent> {
 pub async fn open_agent_side_pane(
     agent: &DetectedAgent,
     url: &str,
-    anchor_block_id: Option<String>,
+    browser_block_in_current_tab: Option<String>,
     existing_agent_block: Option<String>,
 ) -> Result<String, String> {
     let rex_bin = find_binary("rex", &["/opt/homebrew/bin/rex", "/usr/local/bin/rex"])
@@ -98,15 +98,22 @@ pub async fn open_agent_side_pane(
     let session_id = std::env::var("REX_SESSION")
         .map_err(|_| "REX_SESSION not set — docked agent pane requires Rex".to_string())?;
 
+    let self_block = std::env::var("REX_BLOCK").ok();
+    let active_focused = active_window_focused_block(&rex_bin, &session_id).await;
+
+    let resolved_anchor = match (&active_focused, &self_block) {
+        (Some(focused), Some(self_id)) if focused != self_id => Some(focused.clone()),
+        _ => browser_block_in_current_tab.or(active_focused).or(self_block),
+    };
+
     if let Some(existing_id) = existing_agent_block
-        && block_exists(&rex_bin, &session_id, &existing_id).await
+        && same_window_as(&rex_bin, &session_id, &existing_id, resolved_anchor.as_deref()).await
     {
         focus_block(&rex_bin, &session_id, &existing_id).await;
         send_text_to_block(&rex_bin, &session_id, &existing_id, &format!("{url} ")).await?;
         return Ok(existing_id);
     }
 
-    let resolved_anchor = anchor_block_id.or_else(|| std::env::var("REX_BLOCK").ok());
     let label = format!("AI: {}", agent.id);
     let path_prepend: Vec<String> = agent
         .binary
@@ -115,9 +122,9 @@ pub async fn open_agent_side_pane(
         .unwrap_or_default();
 
     let mut payload = serde_json::json!({
-        "direction": "horizontal",
+        "direction": "vertical",
         "side": "after",
-        "ratio": 0.65,
+        "ratio": 0.68,
         "focus": true,
         "layout": {
             "block": {
@@ -245,15 +252,68 @@ async fn send_text_to_block(
     }
 }
 
-async fn block_exists(rex_bin: &Path, session_id: &str, block_id: &str) -> bool {
-    Command::new(rex_bin)
+async fn active_window_focused_block(rex_bin: &Path, session_id: &str) -> Option<String> {
+    let output = Command::new(rex_bin)
+        .args(["session", "inspect", session_id, "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        .ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+
+    let parsed = serde_json::from_slice::<serde_json::Value>(&output.stdout).ok()?;
+    let active_win = parsed.get("active_window_id")?.as_str()?;
+    parsed
+        .get("windows")?
+        .as_array()?
+        .iter()
+        .find(|w| w.get("window_id").and_then(|v| v.as_str()) == Some(active_win))
+        .and_then(|w| w.get("focused_block_id"))
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string)
+}
+
+async fn block_window_id(rex_bin: &Path, session_id: &str, block_id: &str) -> Option<String> {
+    let output = Command::new(rex_bin)
         .args(["block", "inspect", "-s", session_id, block_id, "--json"])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .status()
+        .output()
         .await
-        .is_ok_and(|s| s.success())
+        .ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+    let parsed = serde_json::from_slice::<serde_json::Value>(&output.stdout).ok()?;
+    parsed
+        .pointer("/block/window_id")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string)
+}
+
+async fn same_window_as(
+    rex_bin: &Path,
+    session_id: &str,
+    candidate_block: &str,
+    anchor_block: Option<&str>,
+) -> bool {
+    let Some(cand_win) = block_window_id(rex_bin, session_id, candidate_block).await else {
+        return false;
+    };
+    let Some(anchor_id) = anchor_block else {
+        return true;
+    };
+    let Some(anchor_win) = block_window_id(rex_bin, session_id, anchor_id).await else {
+        return false;
+    };
+    cand_win == anchor_win
 }
 
 async fn focus_block(rex_bin: &Path, session_id: &str, block_id: &str) {
