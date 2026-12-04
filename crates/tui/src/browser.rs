@@ -148,6 +148,7 @@ impl TerminalBrowser {
 
         let this = self.clone();
         tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(450)).await;
             if let Some(key) = this.discover_current_tab_browser_key().await {
                 *this.active_key.lock().await = Some(key);
             }

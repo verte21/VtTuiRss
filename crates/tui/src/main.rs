@@ -7,12 +7,16 @@ mod worker;
 
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use crossterm::cursor::Show;
 use crossterm::event::{self, Event, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -60,6 +64,35 @@ enum ExportFormat {
     Opml,
 }
 
+struct TerminalGuard;
+
+impl TerminalGuard {
+    fn enter() -> io::Result<Self> {
+        enable_raw_mode()?;
+        let mut stdout = io::stdout();
+        execute!(stdout, EnterAlternateScreen, Clear(ClearType::All))?;
+        Ok(Self)
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let mut stdout = io::stdout();
+        let _ = execute!(stdout, LeaveAlternateScreen, Show);
+    }
+}
+
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = disable_raw_mode();
+        let mut stdout = io::stdout();
+        let _ = execute!(stdout, LeaveAlternateScreen, Show);
+        default_hook(info);
+    }));
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
@@ -89,18 +122,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
     spawn_worker(db_path, reader_server, cmd_rx, close_rx, event_tx);
 
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stdout);
+    install_panic_hook();
+    let _terminal_guard = TerminalGuard::enter()?;
+    let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
-    terminal.clear()?;
 
+    let stop_input = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop_input);
     let (input_tx, mut input_rx) = mpsc::unbounded_channel();
-    std::thread::spawn(move || {
-        while let Ok(ev) = event::read() {
-            if input_tx.send(ev).is_err() {
-                break;
+    let input_thread = std::thread::spawn(move || {
+        while !stop_flag.load(Ordering::Relaxed) {
+            match event::poll(Duration::from_millis(120)) {
+                Ok(true) => {
+                    if let Ok(ev) = event::read()
+                        && input_tx.send(ev).is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(false) => {}
+                Err(_) => break,
             }
         }
     });
@@ -114,9 +155,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await;
 
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
+    stop_input.store(true, Ordering::Relaxed);
+    let _ = input_thread.join();
 
     run_result?;
     Ok(())
@@ -134,7 +174,8 @@ async fn run_event_loop(
     while !app.should_quit {
         if dirty {
             if app.needs_terminal_clear {
-                terminal.clear()?;
+                execute!(terminal.backend_mut(), Clear(ClearType::All))?;
+                terminal.autoresize()?;
                 app.needs_terminal_clear = false;
             }
             terminal.draw(|frame| ui::render(frame, app))?;

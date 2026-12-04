@@ -211,7 +211,7 @@ fn convert_parsed_feed(
         .links
         .iter()
         .find(|link| link.rel.as_deref() == Some("alternate") || link.rel.is_none())
-        .map(|link| link.href.clone());
+        .map(|link| resolve_feed_link(feed_url, &link.href));
 
     let articles = parsed
         .entries
@@ -222,7 +222,7 @@ fn convert_parsed_feed(
                 .iter()
                 .find(|l| l.rel.as_deref() == Some("alternate") || l.rel.is_none())
                 .or_else(|| entry.links.first())
-                .map(|l| l.href.clone())
+                .map(|l| resolve_feed_link(feed_url, &l.href))
                 .unwrap_or_default();
 
             let guid = if !entry.id.trim().is_empty() {
@@ -277,6 +277,17 @@ fn convert_parsed_feed(
         .collect();
 
     (title, site_url, articles)
+}
+
+fn resolve_feed_link(base_url: &Url, raw_href: &str) -> String {
+    let trimmed = raw_href.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return trimmed.to_string();
+    }
+    base_url
+        .join(trimmed)
+        .map(|u| u.to_string())
+        .unwrap_or_else(|_| trimmed.to_string())
 }
 
 fn strip_html_summary(raw: &str) -> String {

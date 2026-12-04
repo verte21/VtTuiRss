@@ -65,6 +65,28 @@ pub fn render(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rect) {
     let content_width = area.width.saturating_sub(5) as usize;
     let divider_line = "─".repeat(content_width.saturating_sub(1));
 
+    if app.articles.is_empty() {
+        let empty_msg = if app.active_search.is_some() {
+            "  No matching articles — press Esc to clear search."
+        } else if matches!(
+            app.sidebar_items.get(app.selected_sidebar_idx),
+            Some(FeedSidebarItem::Starred { .. })
+        ) {
+            "  No starred articles yet — press 's' on any article to star it."
+        } else {
+            "  No articles yet — press 'a' to add a feed or 'r' to refresh."
+        };
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::default(),
+                Line::from(Span::styled(empty_msg, Style::default().fg(p.text_muted))),
+            ])
+            .style(Style::default().bg(p.bg)),
+            sections[1],
+        );
+        return;
+    }
+
     let items: Vec<ListItem> = app
         .articles
         .iter()

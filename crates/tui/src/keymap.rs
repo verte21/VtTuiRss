@@ -280,7 +280,8 @@ fn move_down(app: &mut AppState, step: usize) {
             }
         }
         Pane::Reader => {
-            app.reader_scroll = app.reader_scroll.saturating_add(step as u16);
+            let max_scroll = max_reader_scroll(app);
+            app.reader_scroll = app.reader_scroll.saturating_add(step as u16).min(max_scroll);
         }
     }
 }
@@ -342,9 +343,16 @@ fn jump_bottom(app: &mut AppState) {
             }
         }
         Pane::Reader => {
-            app.reader_scroll = app.reader_scroll.saturating_add(200);
+            app.reader_scroll = max_reader_scroll(app);
         }
     }
+}
+
+fn max_reader_scroll(app: &AppState) -> u16 {
+    app.rendered_reader
+        .as_ref()
+        .map(|v| v.lines.len().saturating_sub(10).min(u16::MAX as usize) as u16)
+        .unwrap_or(0)
 }
 
 fn handle_modal_key(
@@ -399,6 +407,17 @@ fn handle_modal_key(
                     AddFeedField::Folder => {
                         folder.pop();
                     }
+                }
+                app.modal = ModalState::AddFeed {
+                    url,
+                    folder,
+                    active_field,
+                };
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                match active_field {
+                    AddFeedField::Url => url.clear(),
+                    AddFeedField::Folder => folder.clear(),
                 }
                 app.modal = ModalState::AddFeed {
                     url,
@@ -469,6 +488,10 @@ fn handle_modal_key(
             }
             KeyCode::Backspace => {
                 query.pop();
+                app.modal = ModalState::Search { query };
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                query.clear();
                 app.modal = ModalState::Search { query };
             }
             KeyCode::Char(ch) => {

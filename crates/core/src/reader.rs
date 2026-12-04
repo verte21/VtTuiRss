@@ -264,7 +264,13 @@ fn rewrite_single_img_tag(tag: &str) -> String {
     let current_src = extract_attr_value(tag, "src");
     let has_real_src = current_src.as_deref().is_some_and(|s| {
         let trimmed = s.trim();
-        !trimmed.is_empty() && !trimmed.starts_with("data:")
+        let lower = trimmed.to_ascii_lowercase();
+        !trimmed.is_empty()
+            && !lower.starts_with("data:")
+            && !lower.contains("placeholder")
+            && !lower.contains("spacer")
+            && !lower.contains("blank.gif")
+            && !lower.contains("1x1")
     });
 
     if has_real_src {

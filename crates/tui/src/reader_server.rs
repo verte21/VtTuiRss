@@ -2,10 +2,12 @@ use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::time::timeout;
 use vt_rss_core::domain::{ReaderDocument, ReaderTheme};
 use vt_rss_core::reader::render_reader_html_with_close;
 
@@ -27,14 +29,25 @@ impl LocalReaderServer {
                 let pages = Arc::clone(&pages_task);
                 let close_tx = close_tx.clone();
                 tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let Ok(n) = stream.read(&mut buf).await else {
+                    let mut buf = [0u8; 8192];
+                    let Ok(Ok(n)) = timeout(Duration::from_secs(3), stream.read(&mut buf)).await
+                    else {
                         return;
                     };
+                    if n == 0 {
+                        return;
+                    }
                     let request = String::from_utf8_lossy(&buf[..n]);
                     let mut parts = request.lines().next().unwrap_or("").split_whitespace();
                     let method = parts.next().unwrap_or("GET");
                     let path = parts.next().unwrap_or("/");
+
+                    if method == "OPTIONS" {
+                        let response = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(response.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                        return;
+                    }
 
                     if method == "POST"
                         && let Some(key) = path.strip_prefix("/close/")
