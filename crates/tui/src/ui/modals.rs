@@ -2,7 +2,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph};
 use vt_rss_core::domain::{DefaultOpenMode, ReaderTheme};
 
 use crate::app::{AddFeedField, AppState, ModalState};
@@ -65,49 +65,6 @@ pub fn render_modal(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rect
 
             frame.render_widget(
                 Paragraph::new(lines).block(modal_block(" + Add Feed ", p.accent, p)),
-                popup,
-            );
-        }
-
-        ModalState::LinkJump { input } => {
-            let popup = centered_rect(74, 17, area);
-            frame.render_widget(Clear, popup);
-
-            let mut lines = vec![
-                Line::from(vec![
-                    Span::styled(
-                        "Link #  ",
-                        Style::default().fg(p.warn).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!(" {input}▎ "),
-                        Style::default().fg(p.text).bg(p.surface_alt),
-                    ),
-                    Span::styled(
-                        "   Enter open  ·  Esc cancel",
-                        Style::default().fg(p.text_dim),
-                    ),
-                ]),
-                Line::default(),
-            ];
-
-            if let Some(doc) = &app.active_document {
-                for link in doc.links.iter().take(10) {
-                    lines.push(Line::from(vec![
-                        Span::styled(
-                            format!("[{}] ", link.index),
-                            Style::default().fg(p.warn).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(link.label.clone(), Style::default().fg(p.text)),
-                        Span::styled(format!(" ({})", link.url), Style::default().fg(p.text_dim)),
-                    ]));
-                }
-            }
-
-            frame.render_widget(
-                Paragraph::new(lines)
-                    .block(modal_block(" Follow Link ", p.accent, p))
-                    .wrap(Wrap { trim: true }),
                 popup,
             );
         }
@@ -227,12 +184,12 @@ pub fn render_modal(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rect
         }
 
         ModalState::OpenModePicker { selected_idx } => {
-            let popup = centered_rect(76, 12, area);
+            let popup = centered_rect(82, 11, area);
             frame.render_widget(Clear, popup);
 
             let mut lines = vec![
                 Line::from(Span::styled(
-                    "Default opening mode for Enter / t / p / w (j/k + Enter, or press 1-3):",
+                    "Default opening mode for Enter / t / p / w (j/k + Enter, or press 1-2):",
                     Style::default().fg(p.text_muted),
                 )),
                 Line::default(),
@@ -276,7 +233,7 @@ pub fn render_modal(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rect
 
             lines.push(Line::default());
             lines.push(Line::from(Span::styled(
-                "Persisted to SQLite  ·  Override anytime with b (live) or z (TUI text)  ·  Esc cancel",
+                "Persisted to SQLite  ·  Override anytime with b / B / P (live)  ·  Esc cancel",
                 Style::default().fg(p.text_dim),
             )));
 
@@ -287,25 +244,23 @@ pub fn render_modal(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rect
         }
 
         ModalState::Help => {
-            let popup = centered_rect(76, 26, area);
+            let popup = centered_rect(76, 22, area);
             frame.render_widget(Clear, popup);
 
             let lines = vec![
                 help_row("h / l / Tab", "Switch active pane (Feeds | Articles)", p),
-                help_row("j / k / Ctrl+d / Ctrl+u", "Move selection or scroll TUI Reader", p),
+                help_row("j / k / Ctrl+d / Ctrl+u", "Move selection (or clear input in modals)", p),
                 help_row("g / G", "Jump to top / bottom", p),
                 help_row("Enter / t / p / w", "Open (default mode) in split / tab / popup / window", p),
-                help_row("M", "Set default open mode (Reader / Full Page / Text Only)", p),
-                help_row("b / B / P", "Override: Live webpage in split / new tab / popup", p),
-                help_row("z", "Override: Built-in Full-Screen TUI text reader", p),
+                help_row("M", "Set default open mode (Smart Reader / Always Live)", p),
+                help_row("b / B / P", "Force live webpage in split / new tab / popup", p),
                 help_row("T", "Theme Picker (syncs TUI + Reader Mode)", p),
-                help_row("f / H / L", "Follow link / Back / Forward in TUI Reader", p),
                 help_row("o", "Open current URL in default OS browser", p),
                 help_row("a / d", "Add feed (auto-discovery) / delete selected feed", p),
                 help_row("r / R / Ctrl+r", "Refresh feed / refresh all / force-reload article", p),
                 help_row("m / A / s", "Toggle read / mark feed read / star article", p),
                 help_row("/ / e", "Full-text search (FTS5) / export feeds.toml", p),
-                help_row("q / Esc", "Exit modal / popup / TUI Reader or quit", p),
+                help_row("q / Esc", "Exit modal / close popup or quit", p),
             ];
 
             frame.render_widget(

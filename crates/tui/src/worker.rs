@@ -6,11 +6,9 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinSet;
 use vt_rss_core::discovery::FeedFetcher;
-use vt_rss_core::domain::{
-    CoreError, Feed, InlineSpan, ReaderBlock, ReaderDocument, ReaderTheme,
-};
+use vt_rss_core::domain::{CoreError, Feed, ReaderDocument, ReaderTheme};
 use vt_rss_core::reader::{
-    ArticleReader, document_from_fallback_html, looks_like_skeleton_reader_html,
+    ArticleReader, is_known_web_app_url, looks_like_skeleton_reader_html,
 };
 use vt_rss_core::storage::FeedRepository;
 
@@ -27,15 +25,12 @@ pub enum WorkerCommand {
     },
     RefreshFeed(Feed),
     RefreshAll(Vec<Feed>),
-    FetchReader {
+    OpenSmartReader {
         request_id: u64,
         url: String,
-        fallback_title: String,
-        fallback_byline: Option<String>,
-        fallback_site: Option<String>,
-        fallback_html: Option<String>,
+        title: String,
         bypass_cache: bool,
-        browser_target: Option<OpenTarget>,
+        target: OpenTarget,
         theme: ReaderTheme,
     },
     OpenLiveInTerminalBrowser {
@@ -231,15 +226,12 @@ pub fn spawn_worker(
                             });
                         }
 
-                        WorkerCommand::FetchReader {
+                        WorkerCommand::OpenSmartReader {
                             request_id,
                             url,
-                            fallback_title,
-                            fallback_byline,
-                            fallback_site,
-                            fallback_html,
+                            title,
                             bypass_cache,
-                            browser_target,
+                            target,
                             theme,
                         } => {
                             let reader = reader.clone();
@@ -249,6 +241,36 @@ pub fn spawn_worker(
                             let popup_layer = Arc::clone(&popup_layer);
                             let tx = event_tx.clone();
                             tokio::spawn(async move {
+                                let Some(browser) = browser else {
+                                    let _ = open::that(&url);
+                                    let _ = tx.send(WorkerEvent::BrowserOpened {
+                                        label: format!("Opened in OS browser: {title}"),
+                                    });
+                                    return;
+                                };
+
+                                let is_popup = target == OpenTarget::FloatingPopup;
+                                if is_popup {
+                                    let prev = popup_layer.lock().await.take();
+                                    if let Some(prev_id) = prev {
+                                        let _ = TerminalBrowser::close_rex_layer(&prev_id).await;
+                                    }
+                                }
+
+                                if is_known_web_app_url(&url) {
+                                    open_and_report(
+                                        &browser,
+                                        &url,
+                                        target,
+                                        &title,
+                                        format!("Live web app ({}): {title}", target.label()),
+                                        &popup_layer,
+                                        &tx,
+                                    )
+                                    .await;
+                                    return;
+                                }
+
                                 let cached_doc = if !bypass_cache {
                                     let repo_for_read = Arc::clone(&repo);
                                     let cache_url = url.clone();
@@ -268,121 +290,64 @@ pub fn spawn_worker(
                                 };
 
                                 let document = match cached_doc {
-                                    Some(doc) => doc,
-                                    None => {
-                                        let fetched_doc = match reader.fetch_article(&url).await {
-                                            Ok(doc) => doc,
-                                            Err(CoreError::BlockedByRemote {
-                                                url: blocked_url,
-                                                status,
-                                            }) => ReaderDocument {
-                                                url: blocked_url,
-                                                title: fallback_title.clone(),
-                                                byline: fallback_byline.clone(),
-                                                site_name: fallback_site.clone(),
-                                                clean_html: None,
-                                                requires_live_browser: true,
-                                                blocks: vec![ReaderBlock::Paragraph(vec![
-                                                    InlineSpan::Plain(format!(
-                                                        "Site blocked automated fetch (HTTP {status}) — opening live in browser."
-                                                    )),
-                                                ])],
-                                                links: Vec::new(),
-                                                fetched_at: Utc::now(),
-                                            },
-                                            Err(err) => {
-                                                if let Some(html) =
-                                                    fallback_html.filter(|h| !h.trim().is_empty())
-                                                {
-                                                    document_from_fallback_html(
-                                                        &url,
-                                                        &fallback_title,
-                                                        fallback_byline,
-                                                        fallback_site,
-                                                        &html,
-                                                    )
-                                                } else {
-                                                    let _ = tx.send(WorkerEvent::Error(format!(
-                                                        "Reader fetch failed: {err}"
-                                                    )));
-                                                    return;
-                                                }
+                                    Some(doc) => Some(doc),
+                                    None => match reader.fetch_article(&url).await {
+                                        Ok(doc) => {
+                                            if !looks_like_skeleton_reader_html(&doc) {
+                                                let to_cache = doc.clone();
+                                                let repo_for_write = Arc::clone(&repo);
+                                                let _ = tokio::task::spawn_blocking(move || {
+                                                    if let Ok(guard) = repo_for_write.lock() {
+                                                        let _ = guard.save_reader_cache(&to_cache);
+                                                    }
+                                                })
+                                                .await;
                                             }
-                                        };
-
-                                        if !fetched_doc.requires_live_browser {
-                                            let to_cache = fetched_doc.clone();
-                                            let repo_for_write = Arc::clone(&repo);
-                                            let _ = tokio::task::spawn_blocking(move || {
-                                                if let Ok(guard) = repo_for_write.lock() {
-                                                    let _ = guard.save_reader_cache(&to_cache);
-                                                }
-                                            })
-                                            .await;
+                                            Some(doc)
                                         }
-
-                                        fetched_doc
-                                    }
+                                        Err(_) => None,
+                                    },
                                 };
 
-                                if let Some(target) = browser_target
-                                    && let Some(browser) = browser
-                                    && let Some(server) = server
-                                {
-                                    let use_live = looks_like_skeleton_reader_html(&document);
-                                    let is_popup = target == OpenTarget::FloatingPopup;
-                                    if is_popup {
-                                        let prev = popup_layer.lock().await.take();
-                                        if let Some(prev_id) = prev {
-                                            let _ = TerminalBrowser::close_rex_layer(&prev_id).await;
-                                        }
-                                    }
-
-                                    let (open_url, status_label) = if use_live {
-                                        (
-                                            document.url.clone(),
-                                            format!(
-                                                "Interactive page — opened live ({}): {}",
-                                                target.label(),
-                                                document.title
-                                            ),
-                                        )
-                                    } else {
-                                        let local_url = server.publish_document(
-                                            &document,
-                                            theme,
-                                            is_popup,
-                                        );
-                                        (
-                                            local_url,
+                                match (document, server) {
+                                    (Some(doc), Some(server))
+                                        if !looks_like_skeleton_reader_html(&doc) =>
+                                    {
+                                        let local_url =
+                                            server.publish_document(&doc, theme, is_popup);
+                                        open_and_report(
+                                            &browser,
+                                            &local_url,
+                                            target,
+                                            &doc.title,
                                             format!(
                                                 "Reader ({}, {}): {}",
                                                 target.label(),
                                                 theme.label(),
-                                                document.title
+                                                doc.title
                                             ),
+                                            &popup_layer,
+                                            &tx,
                                         )
-                                    };
-
-                                    match browser.open_url(&open_url, target, &document.title).await {
-                                        Ok(maybe_layer) => {
-                                            if let Some(layer_id) = maybe_layer {
-                                                *popup_layer.lock().await = Some(layer_id);
-                                            }
-                                            let _ = tx.send(WorkerEvent::BrowserOpened {
-                                                label: status_label,
-                                            });
-                                        }
-                                        Err(err) => {
-                                            let _ = tx.send(WorkerEvent::Error(err));
-                                        }
+                                        .await;
+                                        let _ = tx.send(WorkerEvent::ReaderLoaded {
+                                            request_id,
+                                            document: Box::new(doc),
+                                        });
+                                    }
+                                    _ => {
+                                        open_and_report(
+                                            &browser,
+                                            &url,
+                                            target,
+                                            &title,
+                                            format!("Auto-live ({}): {title}", target.label()),
+                                            &popup_layer,
+                                            &tx,
+                                        )
+                                        .await;
                                     }
                                 }
-
-                                let _ = tx.send(WorkerEvent::ReaderLoaded {
-                                    request_id,
-                                    document: Box::new(document),
-                                });
                             });
                         }
 
@@ -392,9 +357,10 @@ pub fn spawn_worker(
                             let tx = event_tx.clone();
                             tokio::spawn(async move {
                                 let Some(browser) = browser else {
-                                    let _ = tx.send(WorkerEvent::Error(
-                                        "terminal-browser not found on PATH".into(),
-                                    ));
+                                    let _ = open::that(&url);
+                                    let _ = tx.send(WorkerEvent::BrowserOpened {
+                                        label: format!("Opened in OS browser: {title}"),
+                                    });
                                     return;
                                 };
                                 if target == OpenTarget::FloatingPopup {
@@ -403,19 +369,16 @@ pub fn spawn_worker(
                                         let _ = TerminalBrowser::close_rex_layer(&prev_id).await;
                                     }
                                 }
-                                match browser.open_url(&url, target, &title).await {
-                                    Ok(maybe_layer) => {
-                                        if let Some(layer_id) = maybe_layer {
-                                            *popup_layer.lock().await = Some(layer_id);
-                                        }
-                                        let _ = tx.send(WorkerEvent::BrowserOpened {
-                                            label: format!("Live ({}): {title}", target.label()),
-                                        });
-                                    }
-                                    Err(err) => {
-                                        let _ = tx.send(WorkerEvent::Error(err));
-                                    }
-                                }
+                                open_and_report(
+                                    &browser,
+                                    &url,
+                                    target,
+                                    &title,
+                                    format!("Live ({}): {title}", target.label()),
+                                    &popup_layer,
+                                    &tx,
+                                )
+                                .await;
                             });
                         }
 
@@ -449,6 +412,30 @@ pub fn spawn_worker(
             }
         }
     });
+}
+
+async fn open_and_report(
+    browser: &TerminalBrowser,
+    url: &str,
+    target: OpenTarget,
+    title: &str,
+    status_label: String,
+    popup_layer: &Arc<Mutex<Option<String>>>,
+    tx: &UnboundedSender<WorkerEvent>,
+) {
+    match browser.open_url(url, target, title).await {
+        Ok(maybe_layer) => {
+            if let Some(layer_id) = maybe_layer {
+                *popup_layer.lock().await = Some(layer_id);
+            }
+            let _ = tx.send(WorkerEvent::BrowserOpened {
+                label: status_label,
+            });
+        }
+        Err(err) => {
+            let _ = tx.send(WorkerEvent::Error(err));
+        }
+    }
 }
 
 async fn refresh_single_feed(

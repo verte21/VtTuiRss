@@ -23,23 +23,12 @@ pub fn handle_key_event(
 
     match key.code {
         KeyCode::Char('q') => {
-            if app.reader_fullscreen {
-                app.reader_fullscreen = false;
-                app.needs_terminal_clear = true;
-                app.active_pane = Pane::Articles;
-            } else {
-                app.should_quit = true;
-            }
+            app.should_quit = true;
         }
         KeyCode::Esc => {
-            if app.reader_fullscreen {
-                app.reader_fullscreen = false;
-                app.needs_terminal_clear = true;
-                app.active_pane = Pane::Articles;
-            } else if app.active_search.is_some() {
+            if app.active_search.is_some() {
                 app.active_search = None;
                 let _ = app.reload_articles();
-                app.preview_selected_article();
                 app.status_message = "Cleared search".to_string();
             } else {
                 let _ = cmd_tx.send(WorkerCommand::ClosePopup);
@@ -77,19 +66,6 @@ pub fn handle_key_event(
                 .unwrap_or(0);
             app.modal = ModalState::OpenModePicker { selected_idx };
         }
-        KeyCode::Char('z') => {
-            if app.reader_fullscreen {
-                app.reader_fullscreen = false;
-                app.needs_terminal_clear = true;
-                app.active_pane = Pane::Articles;
-            } else if app.selected_article().is_some() {
-                app.open_selected_article(cmd_tx, true, None);
-            } else if app.active_document.is_some() {
-                app.reader_fullscreen = true;
-                app.needs_terminal_clear = true;
-                app.active_pane = Pane::Reader;
-            }
-        }
         KeyCode::Char('t') => {
             app.open_selected_with_default_mode(cmd_tx, OpenTarget::NewBrowserTab);
         }
@@ -109,80 +85,47 @@ pub fn handle_key_event(
             app.open_selected_live_in_browser(cmd_tx, OpenTarget::FloatingPopup);
         }
         KeyCode::Char('h') | KeyCode::Left => {
-            if !app.reader_fullscreen {
-                app.active_pane = Pane::Feeds;
-            }
+            app.active_pane = Pane::Feeds;
         }
         KeyCode::Char('l') | KeyCode::Right => {
-            if !app.reader_fullscreen {
-                app.active_pane = Pane::Articles;
-            }
+            app.active_pane = Pane::Articles;
         }
         KeyCode::Tab => {
-            if !app.reader_fullscreen {
-                app.active_pane = match app.active_pane {
-                    Pane::Feeds => Pane::Articles,
-                    Pane::Articles | Pane::Reader => Pane::Feeds,
-                };
-            }
+            app.active_pane = match app.active_pane {
+                Pane::Feeds => Pane::Articles,
+                Pane::Articles => Pane::Feeds,
+            };
         }
         KeyCode::Char('j') | KeyCode::Down => move_down(app, 1),
         KeyCode::Char('k') | KeyCode::Up => move_up(app, 1),
         KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            move_down(app, 12);
+            move_down(app, 10);
         }
         KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            move_up(app, 12);
+            move_up(app, 10);
         }
-        KeyCode::PageDown => move_down(app, 16),
-        KeyCode::PageUp => move_up(app, 16),
+        KeyCode::PageDown => move_down(app, 12),
+        KeyCode::PageUp => move_up(app, 12),
         KeyCode::Char('g') => jump_top(app),
         KeyCode::Char('G') => jump_bottom(app),
         KeyCode::Enter => match app.active_pane {
             Pane::Feeds => {
                 app.active_search = None;
                 let _ = app.reload_articles();
-                app.preview_selected_article();
                 app.active_pane = Pane::Articles;
             }
             Pane::Articles => {
                 app.open_selected_with_default_mode(cmd_tx, OpenTarget::Split);
             }
-            Pane::Reader => {
-                if app.has_terminal_browser {
-                    app.open_selected_with_default_mode(cmd_tx, OpenTarget::Split);
-                } else {
-                    app.reader_fullscreen = !app.reader_fullscreen;
-                    app.needs_terminal_clear = true;
-                }
-            }
         },
-        KeyCode::Char('f') => {
-            if let Some(doc) = &app.active_document {
-                if doc.links.is_empty() {
-                    app.status_message = "No links in current document".to_string();
-                } else {
-                    app.modal = ModalState::LinkJump {
-                        input: String::new(),
-                    };
-                }
-            }
-        }
-        KeyCode::Char('H') | KeyCode::Backspace => {
-            app.navigate_back(cmd_tx);
-        }
-        KeyCode::Char('L') => {
-            app.navigate_forward(cmd_tx);
-        }
         KeyCode::Char('o') => {
             let target_url = app
-                .active_document
-                .as_ref()
-                .map(|d| d.url.clone())
-                .or_else(|| app.selected_article().map(|a| a.url.clone()));
+                .selected_article()
+                .map(|a| a.url.clone())
+                .or_else(|| app.opened_article.as_ref().map(|a| a.url.clone()));
             if let Some(url) = target_url {
                 match open::that(&url) {
-                    Ok(()) => app.status_message = format!("Opened in browser: {url}"),
+                    Ok(()) => app.status_message = format!("Opened in OS browser: {url}"),
                     Err(err) => app.status_message = format!("Browser open failed: {err}"),
                 }
             }
@@ -238,13 +181,13 @@ pub fn handle_key_event(
         KeyCode::Char('r') => {
             if let Some(feed) = app.selected_feed().cloned() {
                 app.is_loading = true;
-                app.status_message = format!("Refreshing '{}'...", feed.title);
+                app.status_message = format!("Refreshing '{}'…", feed.title);
                 let _ = cmd_tx.send(WorkerCommand::RefreshFeed(feed));
             } else {
                 let feeds = app.all_feeds();
                 if !feeds.is_empty() {
                     app.is_loading = true;
-                    app.status_message = format!("Refreshing {} feeds...", feeds.len());
+                    app.status_message = format!("Refreshing {} feeds…", feeds.len());
                     let _ = cmd_tx.send(WorkerCommand::RefreshAll(feeds));
                 }
             }
@@ -253,7 +196,7 @@ pub fn handle_key_event(
             let feeds = app.all_feeds();
             if !feeds.is_empty() {
                 app.is_loading = true;
-                app.status_message = format!("Refreshing all {} feeds...", feeds.len());
+                app.status_message = format!("Refreshing all {} feeds…", feeds.len());
                 let _ = cmd_tx.send(WorkerCommand::RefreshAll(feeds));
             }
         }
@@ -269,19 +212,13 @@ fn move_down(app: &mut AppState, step: usize) {
                     (app.selected_sidebar_idx + step).min(app.sidebar_items.len() - 1);
                 app.active_search = None;
                 let _ = app.reload_articles();
-                app.preview_selected_article();
             }
         }
         Pane::Articles => {
             if !app.articles.is_empty() {
                 app.selected_article_idx =
                     (app.selected_article_idx + step).min(app.articles.len() - 1);
-                app.preview_selected_article();
             }
-        }
-        Pane::Reader => {
-            let max_scroll = max_reader_scroll(app);
-            app.reader_scroll = app.reader_scroll.saturating_add(step as u16).min(max_scroll);
         }
     }
 }
@@ -293,17 +230,12 @@ fn move_up(app: &mut AppState, step: usize) {
                 app.selected_sidebar_idx = app.selected_sidebar_idx.saturating_sub(step);
                 app.active_search = None;
                 let _ = app.reload_articles();
-                app.preview_selected_article();
             }
         }
         Pane::Articles => {
             if !app.articles.is_empty() {
                 app.selected_article_idx = app.selected_article_idx.saturating_sub(step);
-                app.preview_selected_article();
             }
-        }
-        Pane::Reader => {
-            app.reader_scroll = app.reader_scroll.saturating_sub(step as u16);
         }
     }
 }
@@ -314,14 +246,9 @@ fn jump_top(app: &mut AppState) {
             app.selected_sidebar_idx = 0;
             app.active_search = None;
             let _ = app.reload_articles();
-            app.preview_selected_article();
         }
         Pane::Articles => {
             app.selected_article_idx = 0;
-            app.preview_selected_article();
-        }
-        Pane::Reader => {
-            app.reader_scroll = 0;
         }
     }
 }
@@ -333,26 +260,14 @@ fn jump_bottom(app: &mut AppState) {
                 app.selected_sidebar_idx = app.sidebar_items.len() - 1;
                 app.active_search = None;
                 let _ = app.reload_articles();
-                app.preview_selected_article();
             }
         }
         Pane::Articles => {
             if !app.articles.is_empty() {
                 app.selected_article_idx = app.articles.len() - 1;
-                app.preview_selected_article();
             }
         }
-        Pane::Reader => {
-            app.reader_scroll = max_reader_scroll(app);
-        }
     }
-}
-
-fn max_reader_scroll(app: &AppState) -> u16 {
-    app.rendered_reader
-        .as_ref()
-        .map(|v| v.lines.len().saturating_sub(10).min(u16::MAX as usize) as u16)
-        .unwrap_or(0)
 }
 
 fn handle_modal_key(
@@ -391,7 +306,7 @@ fn handle_modal_key(
                 let trimmed = url.trim().to_string();
                 if !trimmed.is_empty() {
                     app.is_loading = true;
-                    app.status_message = format!("Discovering feed at {trimmed}...");
+                    app.status_message = format!("Discovering feed at {trimmed}…");
                     let _ = cmd_tx.send(WorkerCommand::AddFeed {
                         url: trimmed,
                         folder: folder.trim().to_string(),
@@ -435,35 +350,6 @@ fn handle_modal_key(
                     folder,
                     active_field,
                 };
-            }
-            _ => {}
-        },
-        ModalState::LinkJump { mut input } => match key.code {
-            KeyCode::Esc => {
-                app.modal = ModalState::None;
-            }
-            KeyCode::Enter => {
-                if let Ok(index) = input.trim().parse::<usize>()
-                    && let Some(link) = app
-                        .active_document
-                        .as_ref()
-                        .and_then(|doc| doc.links.iter().find(|l| l.index == index))
-                        .cloned()
-                {
-                    app.modal = ModalState::None;
-                    app.navigate_to_url(link.url, cmd_tx);
-                } else {
-                    app.status_message = format!("Invalid link number: {input}");
-                    app.modal = ModalState::None;
-                }
-            }
-            KeyCode::Backspace => {
-                input.pop();
-                app.modal = ModalState::LinkJump { input };
-            }
-            KeyCode::Char(ch) if ch.is_ascii_digit() => {
-                input.push(ch);
-                app.modal = ModalState::LinkJump { input };
             }
             _ => {}
         },
@@ -558,7 +444,7 @@ fn handle_modal_key(
                 app.modal = ModalState::None;
                 app.set_default_open_mode(mode);
             }
-            KeyCode::Char(ch @ '1'..='3') => {
+            KeyCode::Char(ch @ '1'..='2') => {
                 let idx = (ch as usize) - ('1' as usize);
                 if let Some(&mode) = DefaultOpenMode::ALL.get(idx) {
                     app.modal = ModalState::None;

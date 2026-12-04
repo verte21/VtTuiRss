@@ -1,25 +1,19 @@
 use std::path::PathBuf;
 
-use chrono::Utc;
 use tokio::sync::mpsc::UnboundedSender;
 use vt_rss_core::domain::{
-    Article, ArticleFilter, CoreResult, DefaultOpenMode, Feed, InlineSpan, ReaderBlock,
-    ReaderDocument, ReaderTheme,
+    Article, ArticleFilter, CoreResult, DefaultOpenMode, Feed, ReaderDocument, ReaderTheme,
 };
 use vt_rss_core::export::{export_feeds_toml, write_text_file};
-use vt_rss_core::history::NavigationHistory;
-use vt_rss_core::reader::document_from_fallback_html;
 use vt_rss_core::storage::FeedRepository;
 
 use crate::browser::OpenTarget;
-use crate::ui::RenderedReaderView;
 use crate::worker::{WorkerCommand, WorkerEvent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pane {
     Feeds,
     Articles,
-    Reader,
 }
 
 #[derive(Debug, Clone)]
@@ -43,9 +37,6 @@ pub enum ModalState {
         url: String,
         folder: String,
         active_field: AddFeedField,
-    },
-    LinkJump {
-        input: String,
     },
     Search {
         query: String,
@@ -73,11 +64,7 @@ pub struct AppState {
     pub selected_article_idx: usize,
     pub active_search: Option<String>,
     pub active_document: Option<ReaderDocument>,
-    pub rendered_reader: Option<RenderedReaderView>,
     pub opened_article: Option<Article>,
-    pub reader_scroll: u16,
-    pub reader_fullscreen: bool,
-    pub history: NavigationHistory,
     pub has_terminal_browser: bool,
     pub reader_theme: ReaderTheme,
     pub default_open_mode: DefaultOpenMode,
@@ -117,11 +104,7 @@ impl AppState {
             selected_article_idx: 0,
             active_search: None,
             active_document: None,
-            rendered_reader: None,
             opened_article: None,
-            reader_scroll: 0,
-            reader_fullscreen: false,
-            history: NavigationHistory::new(),
             has_terminal_browser,
             reader_theme,
             default_open_mode,
@@ -133,7 +116,6 @@ impl AppState {
             should_quit: false,
         };
         app.reload_feeds_and_articles()?;
-        app.preview_selected_article();
         Ok(app)
     }
 
@@ -206,48 +188,6 @@ impl AppState {
             .collect()
     }
 
-    pub fn preview_selected_article(&mut self) {
-        self.reader_scroll = 0;
-        self.rendered_reader = None;
-        let Some(article) = self.selected_article().cloned() else {
-            self.active_document = None;
-            return;
-        };
-
-        if let Ok(Some(cached)) = self.repo.load_reader_cache(&article.url) {
-            self.active_document = Some(cached);
-            return;
-        }
-
-        if let Some(html) = article.content_html.filter(|h| !h.trim().is_empty()) {
-            self.active_document = Some(document_from_fallback_html(
-                &article.url,
-                &article.title,
-                article.author,
-                Some(article.feed_title),
-                &html,
-            ));
-            return;
-        }
-
-        let summary_text = article
-            .summary
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "Press Enter to open Reader Mode in terminal-browser, 'b' for live page, or 'z' for full-screen TUI Reader.".to_string());
-
-        self.active_document = Some(ReaderDocument {
-            url: article.url,
-            title: article.title,
-            byline: article.author,
-            site_name: Some(article.feed_title),
-            clean_html: None,
-            requires_live_browser: false,
-            blocks: vec![ReaderBlock::Paragraph(vec![InlineSpan::Plain(summary_text)])],
-            links: Vec::new(),
-            fetched_at: Utc::now(),
-        });
-    }
-
     pub fn set_default_open_mode(&mut self, mode: DefaultOpenMode) {
         self.default_open_mode = mode;
         let _ = self.repo.set_setting("default_open_mode", mode.id());
@@ -261,17 +201,10 @@ impl AppState {
     ) {
         match self.default_open_mode {
             DefaultOpenMode::ReaderMode => {
-                if self.has_terminal_browser {
-                    self.open_selected_article(cmd_tx, false, Some(target));
-                } else {
-                    self.open_selected_article(cmd_tx, true, None);
-                }
+                self.open_selected_smart_reader(cmd_tx, target, false);
             }
             DefaultOpenMode::FullPage => {
                 self.open_selected_live_in_browser(cmd_tx, target);
-            }
-            DefaultOpenMode::TextOnly => {
-                self.open_selected_article(cmd_tx, true, None);
             }
         }
     }
@@ -283,7 +216,7 @@ impl AppState {
     ) {
         self.reader_theme = theme;
         let _ = self.repo.set_setting("reader_theme", theme.id());
-        self.status_message = format!("Reader theme set to {}", theme.label());
+        self.status_message = format!("Theme set to {}", theme.label());
 
         if self.has_terminal_browser
             && let Some(doc) = self.active_document.clone()
@@ -294,44 +227,6 @@ impl AppState {
                 theme,
             });
         }
-    }
-
-    pub fn force_reload_article(&mut self, cmd_tx: &UnboundedSender<WorkerCommand>) {
-        let Some(article) = self
-            .opened_article
-            .clone()
-            .or_else(|| self.selected_article().cloned())
-        else {
-            return;
-        };
-
-        self.opened_article = Some(article.clone());
-        self.reader_scroll = 0;
-        self.latest_reader_request_id = self.latest_reader_request_id.wrapping_add(1);
-        let request_id = self.latest_reader_request_id;
-        self.is_loading = true;
-        self.status_message = format!("Force reloading (bypass cache): {}", article.title);
-
-        let browser_target = if self.has_terminal_browser && !self.reader_fullscreen {
-            Some(OpenTarget::Split)
-        } else {
-            None
-        };
-        let fallback_html = article
-            .content_html
-            .or_else(|| article.summary.map(|s| format!("<p>{s}</p>")));
-
-        let _ = cmd_tx.send(WorkerCommand::FetchReader {
-            request_id,
-            url: article.url,
-            fallback_title: article.title,
-            fallback_byline: article.author,
-            fallback_site: Some(article.feed_title),
-            fallback_html,
-            bypass_cache: true,
-            browser_target,
-            theme: self.reader_theme,
-        });
     }
 
     pub fn set_article_read_in_memory(&mut self, article_id: i64, feed_id: i64, is_read: bool) {
@@ -372,11 +267,33 @@ impl AppState {
         }
     }
 
-    pub fn open_selected_article(
+    pub fn force_reload_article(&mut self, cmd_tx: &UnboundedSender<WorkerCommand>) {
+        let Some(article) = self
+            .opened_article
+            .clone()
+            .or_else(|| self.selected_article().cloned())
+        else {
+            return;
+        };
+        self.opened_article = Some(article.clone());
+        self.latest_reader_request_id = self.latest_reader_request_id.wrapping_add(1);
+        self.is_loading = true;
+        self.status_message = format!("Force reloading: {}", article.title);
+        let _ = cmd_tx.send(WorkerCommand::OpenSmartReader {
+            request_id: self.latest_reader_request_id,
+            url: article.url,
+            title: article.title,
+            bypass_cache: true,
+            target: OpenTarget::Split,
+            theme: self.reader_theme,
+        });
+    }
+
+    pub fn open_selected_smart_reader(
         &mut self,
         cmd_tx: &UnboundedSender<WorkerCommand>,
-        fullscreen: bool,
-        browser_target: Option<OpenTarget>,
+        target: OpenTarget,
+        bypass_cache: bool,
     ) {
         let Some(article) = self.selected_article().cloned() else {
             return;
@@ -389,36 +306,17 @@ impl AppState {
             self.set_article_read_in_memory(article.id, article.feed_id, true);
         }
 
-        self.reader_scroll = 0;
-        if self.reader_fullscreen != fullscreen {
-            self.reader_fullscreen = fullscreen;
-            self.needs_terminal_clear = true;
-        }
-        if fullscreen {
-            self.active_pane = Pane::Reader;
-        }
-        self.history.reset(article.url.clone());
         self.latest_reader_request_id = self.latest_reader_request_id.wrapping_add(1);
         let request_id = self.latest_reader_request_id;
         self.is_loading = true;
-        self.status_message = match browser_target {
-            Some(target) => format!("Opening Reader ({}): {}", target.label(), article.title),
-            None => format!("Loading article: {}", article.title),
-        };
+        self.status_message = format!("Opening ({}): {}", target.label(), article.title);
 
-        let fallback_html = article
-            .content_html
-            .or_else(|| article.summary.map(|s| format!("<p>{s}</p>")));
-
-        let _ = cmd_tx.send(WorkerCommand::FetchReader {
+        let _ = cmd_tx.send(WorkerCommand::OpenSmartReader {
             request_id,
             url: article.url,
-            fallback_title: article.title,
-            fallback_byline: article.author,
-            fallback_site: Some(article.feed_title),
-            fallback_html,
-            bypass_cache: false,
-            browser_target,
+            title: article.title,
+            bypass_cache,
+            target,
             theme: self.reader_theme,
         });
     }
@@ -439,83 +337,13 @@ impl AppState {
             self.set_article_read_in_memory(article.id, article.feed_id, true);
         }
 
-        if self.has_terminal_browser {
-            self.is_loading = true;
-            self.status_message = format!("Opening live ({}): {}", target.label(), article.url);
-            let _ = cmd_tx.send(WorkerCommand::OpenLiveInTerminalBrowser {
-                url: article.url,
-                title: article.title,
-                target,
-            });
-        } else {
-            match open::that(&article.url) {
-                Ok(()) => self.status_message = format!("Opened in OS browser: {}", article.url),
-                Err(err) => self.status_message = format!("Browser open failed: {err}"),
-            }
-        }
-    }
-
-    pub fn navigate_to_url(&mut self, url: String, cmd_tx: &UnboundedSender<WorkerCommand>) {
-        self.history.push(url.clone());
-        self.reader_scroll = 0;
-        self.latest_reader_request_id = self.latest_reader_request_id.wrapping_add(1);
         self.is_loading = true;
-        self.status_message = format!("Following link: {url}");
-        let _ = cmd_tx.send(WorkerCommand::FetchReader {
-            request_id: self.latest_reader_request_id,
-            url,
-            fallback_title: "Web Page".to_string(),
-            fallback_byline: None,
-            fallback_site: None,
-            fallback_html: None,
-            bypass_cache: false,
-            browser_target: None,
-            theme: self.reader_theme,
+        self.status_message = format!("Opening live ({}): {}", target.label(), article.url);
+        let _ = cmd_tx.send(WorkerCommand::OpenLiveInTerminalBrowser {
+            url: article.url,
+            title: article.title,
+            target,
         });
-    }
-
-    pub fn navigate_back(&mut self, cmd_tx: &UnboundedSender<WorkerCommand>) {
-        if let Some(url) = self.history.go_back().map(ToString::to_string) {
-            self.reader_scroll = 0;
-            self.latest_reader_request_id = self.latest_reader_request_id.wrapping_add(1);
-            self.is_loading = true;
-            self.status_message = format!("Back: {url}");
-            let _ = cmd_tx.send(WorkerCommand::FetchReader {
-                request_id: self.latest_reader_request_id,
-                url,
-                fallback_title: "Web Page".to_string(),
-                fallback_byline: None,
-                fallback_site: None,
-                fallback_html: None,
-                bypass_cache: false,
-                browser_target: None,
-                theme: self.reader_theme,
-            });
-        } else {
-            self.status_message = "At start of navigation history".to_string();
-        }
-    }
-
-    pub fn navigate_forward(&mut self, cmd_tx: &UnboundedSender<WorkerCommand>) {
-        if let Some(url) = self.history.go_forward().map(ToString::to_string) {
-            self.reader_scroll = 0;
-            self.latest_reader_request_id = self.latest_reader_request_id.wrapping_add(1);
-            self.is_loading = true;
-            self.status_message = format!("Forward: {url}");
-            let _ = cmd_tx.send(WorkerCommand::FetchReader {
-                request_id: self.latest_reader_request_id,
-                url,
-                fallback_title: "Web Page".to_string(),
-                fallback_byline: None,
-                fallback_site: None,
-                fallback_html: None,
-                bypass_cache: false,
-                browser_target: None,
-                theme: self.reader_theme,
-            });
-        } else {
-            self.status_message = "At end of navigation history".to_string();
-        }
     }
 
     pub fn export_toml_to_data_dir(&mut self) {
@@ -537,7 +365,6 @@ impl AppState {
             WorkerEvent::FeedAdded { title, inserted } => {
                 self.is_loading = false;
                 let _ = self.reload_feeds_and_articles();
-                self.preview_selected_article();
                 self.status_message = format!("Added '{title}' ({inserted} articles)");
             }
             WorkerEvent::FeedRefreshed { title, inserted } => {
@@ -570,12 +397,7 @@ impl AppState {
                     return;
                 }
                 self.is_loading = false;
-                let doc = *document;
-                if !self.has_terminal_browser || self.reader_fullscreen {
-                    self.status_message = format!("{} ({} links)", doc.title, doc.links.len());
-                }
-                self.rendered_reader = None;
-                self.active_document = Some(doc);
+                self.active_document = Some(*document);
             }
             WorkerEvent::Error(message) => {
                 self.is_loading = false;

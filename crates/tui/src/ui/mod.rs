@@ -2,9 +2,6 @@ mod articles_pane;
 mod feeds_pane;
 mod modals;
 mod palette;
-mod reader_pane;
-
-pub use reader_pane::RenderedReaderView;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -15,7 +12,7 @@ use ratatui::widgets::{Block, Paragraph};
 use crate::app::{AppState, ModalState, Pane};
 use crate::ui::palette::UiPalette;
 
-pub fn render(frame: &mut Frame, app: &mut AppState) {
+pub fn render(frame: &mut Frame, app: &AppState) {
     let area = frame.area();
     let palette = UiPalette::from_theme(app.reader_theme);
 
@@ -34,7 +31,7 @@ pub fn render(frame: &mut Frame, app: &mut AppState) {
     render_top_bar(frame, app, &palette, vertical[0]);
     render_body(frame, app, &palette, vertical[1]);
     render_status_line(frame, app, &palette, vertical[2]);
-    render_keycap_bar(frame, app, &palette, vertical[3]);
+    render_keycap_bar(frame, &palette, vertical[3]);
 
     if app.modal != ModalState::None {
         modals::render_modal(frame, app, &palette, area);
@@ -53,21 +50,6 @@ fn render_top_bar(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rect) 
         Span::raw(" "),
     ];
 
-    if app.reader_fullscreen {
-        left_spans.push(pill(" READER ", p.accent_fg, p.warn));
-        left_spans.push(Span::raw(" "));
-    }
-
-    let (depth_pos, depth_total) = app.history.depth();
-    if depth_total > 1 {
-        left_spans.push(pill(
-            &format!(" History {depth_pos}/{depth_total} "),
-            p.accent_fg,
-            p.success,
-        ));
-        left_spans.push(Span::raw(" "));
-    }
-
     if let Some(query) = &app.active_search {
         left_spans.push(pill(&format!(" ⌕ {query} "), p.accent_fg, p.secondary));
         left_spans.push(Span::raw(" "));
@@ -80,12 +62,13 @@ fn render_top_bar(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rect) 
         ));
     }
 
-    let mut right_spans: Vec<Span<'static>> = Vec::new();
-    right_spans.push(Span::styled(
-        format!(" ▸ {} ", app.default_open_mode.label()),
-        Style::default().fg(p.accent).bg(p.surface_alt),
-    ));
-    right_spans.push(Span::raw(" "));
+    let mut right_spans: Vec<Span<'static>> = vec![
+        Span::styled(
+            format!(" ▸ {} ", app.default_open_mode.label()),
+            Style::default().fg(p.accent).bg(p.surface_alt),
+        ),
+        Span::raw(" "),
+    ];
     if area.width >= 60 {
         right_spans.push(Span::styled(
             format!(" ◐ {} ", app.reader_theme.label()),
@@ -117,12 +100,7 @@ fn render_top_bar(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rect) 
     );
 }
 
-fn render_body(frame: &mut Frame, app: &mut AppState, p: &UiPalette, area: Rect) {
-    if app.reader_fullscreen {
-        reader_pane::render(frame, app, p, area, true);
-        return;
-    }
-
+fn render_body(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rect) {
     let hide_sidebar = area.width < 66 && app.active_pane == Pane::Articles;
     if hide_sidebar {
         articles_pane::render(frame, app, p, area);
@@ -189,21 +167,13 @@ fn render_status_line(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Re
     );
 }
 
-fn render_keycap_bar(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rect) {
-    let items: Vec<(&str, &str)> = if app.reader_fullscreen {
-        vec![
-            ("j/k", "scroll"),
-            ("f", "link"),
-            ("H/L", "history"),
-            ("b", "live"),
-            ("T", "theme"),
-            ("Esc", "back"),
-        ]
-    } else if area.width >= 105 {
-        vec![
+fn render_keycap_bar(frame: &mut Frame, p: &UiPalette, area: Rect) {
+    let items: &[(&str, &str)] = if area.width >= 105 {
+        &[
             ("Enter", "open"),
             ("t", "tab"),
             ("p", "popup"),
+            ("b", "live"),
             ("M", "mode"),
             ("T", "theme"),
             ("a", "add"),
@@ -213,12 +183,12 @@ fn render_keycap_bar(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rec
             ("q", "quit"),
         ]
     } else {
-        vec![
+        &[
             ("Enter", "open"),
             ("p", "popup"),
+            ("b", "live"),
             ("M", "mode"),
             ("T", "theme"),
-            ("a", "add"),
             ("?", "help"),
         ]
     };

@@ -116,46 +116,40 @@ pub enum DefaultOpenMode {
     #[default]
     ReaderMode,
     FullPage,
-    TextOnly,
 }
 
 impl DefaultOpenMode {
-    pub const ALL: [DefaultOpenMode; 3] = [
+    pub const ALL: [DefaultOpenMode; 2] = [
         DefaultOpenMode::ReaderMode,
         DefaultOpenMode::FullPage,
-        DefaultOpenMode::TextOnly,
     ];
 
     pub fn id(self) -> &'static str {
         match self {
             DefaultOpenMode::ReaderMode => "reader",
             DefaultOpenMode::FullPage => "full-page",
-            DefaultOpenMode::TextOnly => "text",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            DefaultOpenMode::ReaderMode => "Reader Mode",
-            DefaultOpenMode::FullPage => "Full Page",
-            DefaultOpenMode::TextOnly => "Text Only",
+            DefaultOpenMode::ReaderMode => "Smart Reader",
+            DefaultOpenMode::FullPage => "Always Live",
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
             DefaultOpenMode::ReaderMode => {
-                "Themed Reader HTML in terminal-browser (auto-live for charts/PDFs)"
+                "Reader Mode for articles; auto-opens live page for apps, charts & media"
             }
-            DefaultOpenMode::FullPage => "Live interactive webpage directly in terminal-browser",
-            DefaultOpenMode::TextOnly => "Built-in Full-Screen TUI text reader (no browser)",
+            DefaultOpenMode::FullPage => "Always open the live webpage directly in terminal-browser",
         }
     }
 
     pub fn from_id(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "full-page" | "full" | "live" => DefaultOpenMode::FullPage,
-            "text" | "tui" => DefaultOpenMode::TextOnly,
             _ => DefaultOpenMode::ReaderMode,
         }
     }

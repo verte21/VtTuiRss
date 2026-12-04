@@ -28,6 +28,14 @@ impl ArticleReader {
     }
 
     pub async fn fetch_article(&self, target_url: &str) -> CoreResult<ReaderDocument> {
+        if is_known_web_app_url(target_url) {
+            return Ok(live_only_document(
+                target_url,
+                filename_from_url(target_url).unwrap_or_else(|| target_url.to_string()),
+                "Interactive web app — opening live in browser.",
+            ));
+        }
+
         let response = self
             .client
             .get(target_url)
@@ -54,25 +62,63 @@ impl ArticleReader {
             .to_ascii_lowercase();
 
         if is_non_html_media(&content_type, &final_url) {
-            return Ok(ReaderDocument {
-                url: final_url.clone(),
-                title: filename_from_url(&final_url).unwrap_or_else(|| final_url.clone()),
-                byline: None,
-                site_name: Url::parse(&final_url)
-                    .ok()
-                    .and_then(|u| u.host_str().map(ToString::to_string)),
-                clean_html: None,
-                requires_live_browser: true,
-                blocks: vec![ReaderBlock::Paragraph(vec![InlineSpan::Plain(format!(
-                    "Non-HTML media ({content_type}) — opening directly in browser."
-                ))])],
-                links: Vec::new(),
-                fetched_at: Utc::now(),
-            });
+            return Ok(live_only_document(
+                &final_url,
+                filename_from_url(&final_url).unwrap_or_else(|| final_url.clone()),
+                &format!("Non-HTML media ({content_type}) — opening live in browser."),
+            ));
         }
 
         let html = response.text().await?;
         extract_reader_document(&final_url, &html)
+    }
+}
+
+fn live_only_document(url: &str, title: String, reason: &str) -> ReaderDocument {
+    ReaderDocument {
+        url: url.to_string(),
+        title,
+        byline: None,
+        site_name: Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(ToString::to_string)),
+        clean_html: None,
+        requires_live_browser: true,
+        blocks: vec![ReaderBlock::Paragraph(vec![InlineSpan::Plain(
+            reason.to_string(),
+        )])],
+        links: Vec::new(),
+        fetched_at: Utc::now(),
+    }
+}
+
+pub fn is_known_web_app_url(raw_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_url) else {
+        return false;
+    };
+    let host = parsed
+        .host_str()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    let path = parsed.path().to_ascii_lowercase();
+
+    match host {
+        "x.com"
+        | "twitter.com"
+        | "youtube.com"
+        | "youtu.be"
+        | "vimeo.com"
+        | "twitch.tv"
+        | "figma.com"
+        | "excalidraw.com"
+        | "reddit.com"
+        | "old.reddit.com"
+        | "open.spotify.com"
+        | "music.apple.com"
+        | "news.ycombinator.com" => true,
+        "github.com" | "gitlab.com" | "codeberg.org" => !path.starts_with("/blog"),
+        _ => false,
     }
 }
 
@@ -110,6 +156,15 @@ fn filename_from_url(url: &str) -> Option<String> {
 }
 
 pub fn extract_reader_document(page_url: &str, html: &str) -> CoreResult<ReaderDocument> {
+    if is_known_web_app_url(page_url) || is_bot_challenge_html(html) {
+        let title = extract_html_title(html).unwrap_or_else(|| page_url.to_string());
+        return Ok(live_only_document(
+            page_url,
+            title,
+            "Interactive or protected page — opening live in browser.",
+        ));
+    }
+
     let prepared_html = promote_lazy_images(html);
     let config = ReadabilityConfig {
         keep_classes: true,
@@ -118,6 +173,7 @@ pub fn extract_reader_document(page_url: &str, html: &str) -> CoreResult<ReaderD
     let mut readability = Readability::new(prepared_html.as_str(), Some(page_url), Some(config))
         .map_err(|err| CoreError::ReaderExtraction(err.to_string()))?;
 
+    let probably_readable = readability.is_probably_readable();
     let article = readability
         .parse()
         .map_err(|err| CoreError::ReaderExtraction(err.to_string()))?;
@@ -136,14 +192,33 @@ pub fn extract_reader_document(page_url: &str, html: &str) -> CoreResult<ReaderD
         byline: article.byline.filter(|b| !b.trim().is_empty()),
         site_name: article.site_name.filter(|s| !s.trim().is_empty()),
         clean_html: Some(clean_html),
-        requires_live_browser: false,
+        requires_live_browser: !probably_readable,
         blocks,
         links,
         fetched_at: Utc::now(),
     };
 
-    doc.requires_live_browser = detect_requires_live_browser(html, &doc);
+    if !doc.requires_live_browser {
+        doc.requires_live_browser = detect_requires_live_browser(html, &doc);
+    }
     Ok(doc)
+}
+
+fn extract_html_title(html: &str) -> Option<String> {
+    let doc = Html::parse_document(html);
+    let selector = scraper::Selector::parse("title").ok()?;
+    let title = doc
+        .select(&selector)
+        .next()?
+        .text()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 pub fn document_from_fallback_html(
@@ -170,15 +245,25 @@ pub fn document_from_fallback_html(
 }
 
 pub fn looks_like_skeleton_reader_html(doc: &ReaderDocument) -> bool {
-    if doc.requires_live_browser {
+    if doc.requires_live_browser || is_known_web_app_url(&doc.url) {
         return true;
     }
     let Some(html) = doc.clean_html.as_deref() else {
-        return false;
+        return true;
     };
     let lower = html.to_ascii_lowercase();
     let plain_len = doc.plain_text().trim().chars().count();
-    plain_len < 700
+    let paragraph_count = doc
+        .blocks
+        .iter()
+        .filter(|b| matches!(b, ReaderBlock::Paragraph(_) | ReaderBlock::ListItem { .. }))
+        .count();
+
+    if plain_len < 380 || paragraph_count < 2 {
+        return true;
+    }
+
+    plain_len < 900
         && (lower.contains("loading data")
             || lower.contains("class=\"stat skeleton\"")
             || lower.contains("skeleton")
@@ -207,15 +292,28 @@ fn detect_requires_live_browser(raw_html: &str, doc: &ReaderDocument) -> bool {
 
     let raw_lower = raw_html.to_ascii_lowercase();
     let plain_len = doc.plain_text().trim().chars().count();
+    let paragraph_count = doc
+        .blocks
+        .iter()
+        .filter(|b| matches!(b, ReaderBlock::Paragraph(_)))
+        .count();
 
-    let has_canvas_or_chart = raw_lower.contains("<canvas")
+    let has_interactive_graphics = raw_lower.contains("<canvas")
+        || raw_lower.contains("#version 300 es")
+        || raw_lower.contains("getcontext('webgl")
+        || raw_lower.contains("getcontext(\"webgl")
         || raw_lower.contains("chart.js")
         || raw_lower.contains("plotly")
         || raw_lower.contains("echarts")
         || raw_lower.contains("vega-embed")
+        || raw_lower.contains("three.min.js")
         || raw_lower.contains("d3.min.js");
 
-    if has_canvas_or_chart && plain_len < 1200 {
+    if has_interactive_graphics && plain_len < 1500 {
+        return true;
+    }
+
+    if raw_html.len() > 40_000 && paragraph_count < 3 && plain_len < 800 {
         return true;
     }
 
@@ -1193,7 +1291,6 @@ mod tests {
             </html>
         "#;
         let doc = extract_reader_document("https://example.org/posts/lazy", html).unwrap();
-        assert!(!doc.requires_live_browser);
         assert!(doc.blocks.iter().any(|b| matches!(
             b,
             ReaderBlock::Image { url, alt } if url == "https://example.org/assets/diagram.png" && alt == "Diagram"
@@ -1201,5 +1298,48 @@ mod tests {
 
         let rendered = super::render_reader_html(&doc, crate::domain::ReaderTheme::Midnight);
         assert!(rendered.contains("content=\"no-referrer\""));
+    }
+
+    #[test]
+    fn routes_webgl_interactive_apps_and_web_app_urls_to_live_browser() {
+        let webgl_quiz = r#"
+            <!doctype html>
+            <html>
+              <head><title>Illuminated Quiz</title></head>
+              <body>
+                <p>Enable JavaScript to play.</p>
+                <canvas id="manuscript"></canvas>
+                <script>const fs = `#version 300 es\nvoid main(){}`;</script>
+              </body>
+            </html>
+        "#;
+        let doc = extract_reader_document("https://blesswrong.com/#creed", webgl_quiz).unwrap();
+        assert!(doc.requires_live_browser);
+
+        assert!(super::is_known_web_app_url("https://github.com/laravel/go"));
+        assert!(super::is_known_web_app_url("https://x.com/user/status/123"));
+        assert!(super::is_known_web_app_url("https://news.ycombinator.com/item?id=1"));
+        assert!(!super::is_known_web_app_url("https://blog.rust-lang.org/post"));
+    }
+
+    #[test]
+    fn keeps_long_form_articles_in_smart_reader_mode() {
+        let html = r#"
+            <!doctype html>
+            <html>
+              <head><title>Why Small Systems Last</title></head>
+              <body>
+                <article>
+                  <h1>Why Small Systems Last</h1>
+                  <p>Software that stays focused on a single clear purpose tends to outlive sprawling platforms by decades. Every unnecessary abstraction layer adds cognitive drag, fragile upgrade paths, and subtle edge cases that only surface under production load.</p>
+                  <p>When we design tools around simple data models and explicit state transitions, debugging remains straightforward even years later. Reading the source code from top to bottom takes minutes instead of weeks of archeology across microservices.</p>
+                  <p>The hardest part of engineering discipline is deciding what to leave out. Dropping half-working features keeps the core workflow crisp, fast, and reliable for the people who depend on it every single day.</p>
+                </article>
+              </body>
+            </html>
+        "#;
+        let doc = extract_reader_document("https://example.org/essays/small-systems", html).unwrap();
+        assert!(!doc.requires_live_browser);
+        assert!(!super::looks_like_skeleton_reader_html(&doc));
     }
 }
