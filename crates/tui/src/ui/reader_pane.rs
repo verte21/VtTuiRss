@@ -8,7 +8,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph, Wrap};
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{Theme, ThemeSet};
 use syntect::parsing::SyntaxSet;
-use vt_rss_core::domain::{InlineSpan, ReaderBlock, ReaderDocument};
+use vt_rss_core::domain::{InlineSpan, ReaderBlock, ReaderDocument, ReaderTheme};
 
 use crate::app::{AppState, Pane};
 use crate::ui::palette::UiPalette;
@@ -16,7 +16,14 @@ use crate::ui::palette::UiPalette;
 static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
 static THEME_SET: OnceLock<ThemeSet> = OnceLock::new();
 
-pub fn render(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rect, fullscreen: bool) {
+pub struct RenderedReaderView {
+    pub url: String,
+    pub theme: ReaderTheme,
+    pub rule_width: usize,
+    pub lines: Vec<Line<'static>>,
+}
+
+pub fn render(frame: &mut Frame, app: &mut AppState, p: &UiPalette, area: Rect, fullscreen: bool) {
     let is_focused = app.active_pane == Pane::Reader || fullscreen;
     let border_color = if is_focused {
         p.border_focused
@@ -47,7 +54,7 @@ pub fn render(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rect, full
         let placeholder = if app.is_loading {
             "Fetching article in Reader Mode…"
         } else {
-            "Select an article and press Enter (split), t (new tab), p (popup), c (ask AI), or z (TUI reader)."
+            "Select an article and press Enter (split), t (new tab), p (popup), or z (TUI reader)."
         };
         frame.render_widget(
             Paragraph::new(placeholder)
@@ -73,13 +80,27 @@ pub fn render(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rect, full
     };
 
     let rule_width = (content_area.width as usize).clamp(20, 72);
-    let lines = build_document_lines(doc, p, rule_width);
-    let paragraph = Paragraph::new(lines)
-        .style(Style::default().fg(p.text).bg(p.bg))
-        .wrap(Wrap { trim: false })
-        .scroll((app.reader_scroll, 0));
+    let needs_rebuild = app.rendered_reader.as_ref().is_none_or(|view| {
+        view.url != doc.url || view.theme != app.reader_theme || view.rule_width != rule_width
+    });
 
-    frame.render_widget(paragraph, content_area);
+    if needs_rebuild {
+        let lines = build_document_lines(doc, p, rule_width);
+        app.rendered_reader = Some(RenderedReaderView {
+            url: doc.url.clone(),
+            theme: app.reader_theme,
+            rule_width,
+            lines,
+        });
+    }
+
+    if let Some(view) = app.rendered_reader.as_ref() {
+        let paragraph = Paragraph::new(view.lines.clone())
+            .style(Style::default().fg(p.text).bg(p.bg))
+            .wrap(Wrap { trim: false })
+            .scroll((app.reader_scroll, 0));
+        frame.render_widget(paragraph, content_area);
+    }
 }
 
 fn build_document_lines(
@@ -201,7 +222,9 @@ fn render_inline_spans(spans: &[InlineSpan], p: &UiPalette) -> Vec<Span<'static>
     let mut out = Vec::new();
     for span in spans {
         match span {
-            InlineSpan::Plain(text) => out.push(Span::styled(text.clone(), Style::default().fg(p.text))),
+            InlineSpan::Plain(text) => {
+                out.push(Span::styled(text.clone(), Style::default().fg(p.text)))
+            }
             InlineSpan::Strong(text) => out.push(Span::styled(
                 text.clone(),
                 Style::default().fg(p.text).add_modifier(Modifier::BOLD),

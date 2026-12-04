@@ -226,68 +226,6 @@ pub fn render_modal(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rect
             );
         }
 
-        ModalState::AgentPicker { selected_idx } => {
-            let height = (app.detected_agents.len() as u16 + 8).clamp(10, 18);
-            let popup = centered_rect(72, height, area);
-            frame.render_widget(Clear, popup);
-
-            let mut lines = vec![
-                Line::from(Span::styled(
-                    "Detected CLI agents on this machine (j/k + Enter, or press 1-9):",
-                    Style::default().fg(p.text_muted),
-                )),
-                Line::default(),
-            ];
-
-            for (idx, agent) in app.detected_agents.iter().enumerate() {
-                let is_selected = idx == *selected_idx;
-                let is_default = app.preferred_agent_id.as_deref() == Some(agent.id);
-                let marker = if is_selected { "▎" } else { " " };
-                let check = if is_default { " ✓" } else { "" };
-                let bg = if is_selected {
-                    p.selection_bg
-                } else {
-                    p.surface
-                };
-
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("{marker} {} ", idx + 1),
-                        Style::default().fg(p.warn).bg(bg).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled("✦ ", Style::default().fg(p.secondary).bg(bg)),
-                    Span::styled(
-                        format!("{:<20}", agent.name),
-                        Style::default()
-                            .fg(p.text)
-                            .bg(bg)
-                            .add_modifier(if is_selected {
-                                Modifier::BOLD
-                            } else {
-                                Modifier::empty()
-                            }),
-                    ),
-                    Span::styled(
-                        format!("{}{check}", agent.description),
-                        Style::default()
-                            .fg(if is_selected { p.accent } else { p.text_dim })
-                            .bg(bg),
-                    ),
-                ]));
-            }
-
-            lines.push(Line::default());
-            lines.push(Line::from(Span::styled(
-                "Docks a slim right-side agent pane with URL pre-filled  ·  'c' opens/reuses  ·  Esc cancel",
-                Style::default().fg(p.text_dim),
-            )));
-
-            frame.render_widget(
-                Paragraph::new(lines).block(modal_block(" ✦ Attach AI Agent ", p.secondary, p)),
-                popup,
-            );
-        }
-
         ModalState::OpenModePicker { selected_idx } => {
             let popup = centered_rect(76, 12, area);
             frame.render_widget(Clear, popup);
@@ -360,7 +298,6 @@ pub fn render_modal(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rect
                 help_row("M", "Set default open mode (Reader / Full Page / Text Only)", p),
                 help_row("b / B / P", "Override: Live webpage in split / new tab / popup", p),
                 help_row("z", "Override: Built-in Full-Screen TUI text reader", p),
-                help_row("c / C", "Attach AI agent to opened page / pick default agent", p),
                 help_row("T", "Theme Picker (syncs TUI + Reader Mode)", p),
                 help_row("f / H / L", "Follow link / Back / Forward in TUI Reader", p),
                 help_row("o", "Open current URL in default OS browser", p),

@@ -1,9 +1,9 @@
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use chrono::Utc;
-use tokio::sync::Mutex;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinSet;
 use vt_rss_core::discovery::FeedFetcher;
 use vt_rss_core::domain::{
@@ -14,9 +14,10 @@ use vt_rss_core::reader::{
 };
 use vt_rss_core::storage::FeedRepository;
 
-use crate::agents::{DetectedAgent, open_agent_side_pane};
 use crate::browser::{OpenTarget, TerminalBrowser};
 use crate::reader_server::LocalReaderServer;
+
+const MAX_CONCURRENT_FEED_REFRESHES: usize = 8;
 
 #[derive(Debug)]
 pub enum WorkerCommand {
@@ -46,13 +47,7 @@ pub enum WorkerCommand {
         document: Box<ReaderDocument>,
         theme: ReaderTheme,
     },
-    SetActiveAgent(DetectedAgent),
     ClosePopup,
-    AttachAgentToUrl {
-        agent: DetectedAgent,
-        title: String,
-        url: String,
-    },
 }
 
 #[derive(Debug)]
@@ -82,9 +77,7 @@ pub enum WorkerEvent {
 pub fn spawn_worker(
     db_path: PathBuf,
     reader_server: Option<LocalReaderServer>,
-    mut active_agent: Option<DetectedAgent>,
     mut cmd_rx: UnboundedReceiver<WorkerCommand>,
-    mut ask_rx: UnboundedReceiver<ReaderDocument>,
     mut close_rx: UnboundedReceiver<String>,
     event_tx: UnboundedSender<WorkerEvent>,
 ) {
@@ -93,10 +86,15 @@ pub fn spawn_worker(
             let _ = event_tx.send(WorkerEvent::Error("Failed to initialize HTTP client".into()));
             return;
         };
+        let Ok(repo) = FeedRepository::open(&db_path) else {
+            let _ = event_tx.send(WorkerEvent::Error("Failed to open SQLite database".into()));
+            return;
+        };
+        let shared_repo = Arc::new(StdMutex::new(repo));
         let reader = ArticleReader::new(fetcher.client().clone());
         let terminal_browser = TerminalBrowser::detect();
         let popup_layer: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let agent_block: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let refresh_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_FEED_REFRESHES));
 
         loop {
             tokio::select! {
@@ -113,31 +111,11 @@ pub fn spawn_worker(
                         }
                     });
                 }
-                Some(doc_from_page) = ask_rx.recv() => {
-                    if let Some(agent) = active_agent.clone() {
-                        spawn_agent_attachment(
-                            agent,
-                            doc_from_page.title,
-                            doc_from_page.url,
-                            terminal_browser.clone(),
-                            Arc::clone(&agent_block),
-                            event_tx.clone(),
-                        );
-                    } else {
-                        let _ = event_tx.send(WorkerEvent::Error(
-                            "No CLI agents detected on PATH".into(),
-                        ));
-                    }
-                }
                 maybe_cmd = cmd_rx.recv() => {
                     let Some(command) = maybe_cmd else {
                         break;
                     };
                     match command {
-                        WorkerCommand::SetActiveAgent(agent) => {
-                            active_agent = Some(agent);
-                        }
-
                         WorkerCommand::ClosePopup => {
                             let popup_layer = Arc::clone(&popup_layer);
                             let tx = event_tx.clone();
@@ -154,24 +132,26 @@ pub fn spawn_worker(
 
                         WorkerCommand::AddFeed { url, folder } => {
                             let fetcher = fetcher.clone();
-                            let db_path = db_path.clone();
+                            let repo = Arc::clone(&shared_repo);
                             let tx = event_tx.clone();
                             tokio::spawn(async move {
                                 match fetcher.discover_and_fetch(&url, &folder).await {
                                     Ok(discovered) => {
                                         let title = discovered.feed.title.clone();
                                         let saved = tokio::task::spawn_blocking(move || {
-                                            let repo = FeedRepository::open(&db_path)?;
-                                            let feed_id = repo.upsert_feed(&discovered.feed)?;
+                                            let guard = repo.lock().map_err(|_| {
+                                                CoreError::Serialization("db lock poisoned".into())
+                                            })?;
+                                            let feed_id = guard.upsert_feed(&discovered.feed)?;
                                             let inserted =
-                                                repo.upsert_articles(feed_id, &discovered.articles)?;
-                                            repo.update_feed_sync_metadata(
+                                                guard.upsert_articles(feed_id, &discovered.articles)?;
+                                            guard.update_feed_sync_metadata(
                                                 feed_id,
                                                 discovered.etag.as_deref(),
                                                 discovered.last_modified.as_deref(),
                                                 Utc::now(),
                                             )?;
-                                            Ok::<usize, vt_rss_core::domain::CoreError>(inserted)
+                                            Ok::<usize, CoreError>(inserted)
                                         })
                                         .await;
 
@@ -196,10 +176,10 @@ pub fn spawn_worker(
 
                         WorkerCommand::RefreshFeed(feed) => {
                             let fetcher = fetcher.clone();
-                            let db_path = db_path.clone();
+                            let repo = Arc::clone(&shared_repo);
                             let tx = event_tx.clone();
                             tokio::spawn(async move {
-                                match refresh_single_feed(&fetcher, &db_path, &feed).await {
+                                match refresh_single_feed(&fetcher, &repo, &feed).await {
                                     Ok(inserted) => {
                                         let _ = tx.send(WorkerEvent::FeedRefreshed {
                                             title: feed.title,
@@ -218,15 +198,21 @@ pub fn spawn_worker(
 
                         WorkerCommand::RefreshAll(feeds) => {
                             let fetcher = fetcher.clone();
-                            let db_path = db_path.clone();
+                            let repo = Arc::clone(&shared_repo);
+                            let sem = Arc::clone(&refresh_semaphore);
                             let tx = event_tx.clone();
                             tokio::spawn(async move {
                                 let mut join_set = JoinSet::new();
                                 for feed in feeds {
                                     let fetcher = fetcher.clone();
-                                    let db_path = db_path.clone();
+                                    let repo = Arc::clone(&repo);
+                                    let sem = Arc::clone(&sem);
                                     join_set.spawn(async move {
-                                        refresh_single_feed(&fetcher, &db_path, &feed).await
+                                        let _permit = sem
+                                            .acquire_owned()
+                                            .await
+                                            .map_err(|e| e.to_string())?;
+                                        refresh_single_feed(&fetcher, &repo, &feed).await
                                     });
                                 }
 
@@ -257,23 +243,24 @@ pub fn spawn_worker(
                             theme,
                         } => {
                             let reader = reader.clone();
-                            let db_path = db_path.clone();
+                            let repo = Arc::clone(&shared_repo);
                             let browser = terminal_browser.clone();
                             let server = reader_server.clone();
                             let popup_layer = Arc::clone(&popup_layer);
-                            let agent_label = active_agent.as_ref().map(|a| a.id);
                             let tx = event_tx.clone();
                             tokio::spawn(async move {
                                 let cached_doc = if !bypass_cache {
-                                    let cache_db = db_path.clone();
+                                    let repo_for_read = Arc::clone(&repo);
                                     let cache_url = url.clone();
                                     tokio::task::spawn_blocking(move || {
-                                        let repo = FeedRepository::open(&cache_db)?;
-                                        repo.load_reader_cache(&cache_url)
+                                        repo_for_read
+                                            .lock()
+                                            .ok()
+                                            .and_then(|guard| guard.load_reader_cache(&cache_url).ok())
+                                            .flatten()
                                     })
                                     .await
                                     .ok()
-                                    .and_then(|res| res.ok())
                                     .flatten()
                                     .filter(|doc| doc.clean_html.is_some())
                                 } else {
@@ -325,9 +312,10 @@ pub fn spawn_worker(
 
                                         if !fetched_doc.requires_live_browser {
                                             let to_cache = fetched_doc.clone();
+                                            let repo_for_write = Arc::clone(&repo);
                                             let _ = tokio::task::spawn_blocking(move || {
-                                                if let Ok(repo) = FeedRepository::open(&db_path) {
-                                                    let _ = repo.save_reader_cache(&to_cache);
+                                                if let Ok(guard) = repo_for_write.lock() {
+                                                    let _ = guard.save_reader_cache(&to_cache);
                                                 }
                                             })
                                             .await;
@@ -363,7 +351,6 @@ pub fn spawn_worker(
                                         let local_url = server.publish_document(
                                             &document,
                                             theme,
-                                            agent_label,
                                             is_popup,
                                         );
                                         (
@@ -435,7 +422,6 @@ pub fn spawn_worker(
                         WorkerCommand::ApplyThemeToActiveDocument { document, theme } => {
                             let browser = terminal_browser.clone();
                             let server = reader_server.clone();
-                            let agent_label = active_agent.as_ref().map(|a| a.id);
                             let tx = event_tx.clone();
                             tokio::spawn(async move {
                                 let (Some(browser), Some(server)) = (browser, server) else {
@@ -444,8 +430,7 @@ pub fn spawn_worker(
                                 if looks_like_skeleton_reader_html(&document) {
                                     return;
                                 }
-                                let local_url =
-                                    server.publish_document(&document, theme, agent_label, false);
+                                let local_url = server.publish_document(&document, theme, false);
                                 match browser.reload_current_tab_if_open(&local_url).await {
                                     Ok(true) => {
                                         let _ = tx.send(WorkerEvent::BrowserOpened {
@@ -459,17 +444,6 @@ pub fn spawn_worker(
                                 }
                             });
                         }
-
-                        WorkerCommand::AttachAgentToUrl { agent, title, url } => {
-                            spawn_agent_attachment(
-                                agent,
-                                title,
-                                url,
-                                terminal_browser.clone(),
-                                Arc::clone(&agent_block),
-                                event_tx.clone(),
-                            );
-                        }
                     }
                 }
             }
@@ -477,38 +451,9 @@ pub fn spawn_worker(
     });
 }
 
-fn spawn_agent_attachment(
-    agent: DetectedAgent,
-    title: String,
-    url: String,
-    browser: Option<TerminalBrowser>,
-    agent_block: Arc<Mutex<Option<String>>>,
-    tx: UnboundedSender<WorkerEvent>,
-) {
-    tokio::spawn(async move {
-        let anchor_block = match browser {
-            Some(ref tb) => tb.current_tab_browser_block_id().await,
-            None => None,
-        };
-        let existing_block = agent_block.lock().await.clone();
-
-        match open_agent_side_pane(&agent, &url, anchor_block, existing_block).await {
-            Ok(block_id) => {
-                *agent_block.lock().await = Some(block_id);
-                let _ = tx.send(WorkerEvent::BrowserOpened {
-                    label: format!("Attached {} → {title}", agent.name),
-                });
-            }
-            Err(err) => {
-                let _ = tx.send(WorkerEvent::Error(err));
-            }
-        }
-    });
-}
-
 async fn refresh_single_feed(
     fetcher: &FeedFetcher,
-    db_path: &PathBuf,
+    repo: &Arc<StdMutex<FeedRepository>>,
     feed: &Feed,
 ) -> Result<usize, String> {
     let fetched = fetcher
@@ -521,23 +466,26 @@ async fn refresh_single_feed(
         .map_err(|e| e.to_string())?;
 
     let feed_id = feed.id;
-    let db_path = db_path.clone();
+    let repo = Arc::clone(repo);
     tokio::task::spawn_blocking(move || {
-        let repo = FeedRepository::open(&db_path)?;
+        let guard = repo.lock().map_err(|_| "db lock poisoned".to_string())?;
         let inserted = if fetched.not_modified {
             0
         } else {
-            repo.upsert_articles(feed_id, &fetched.articles)?
+            guard
+                .upsert_articles(feed_id, &fetched.articles)
+                .map_err(|e| e.to_string())?
         };
-        repo.update_feed_sync_metadata(
-            feed_id,
-            fetched.etag.as_deref(),
-            fetched.last_modified.as_deref(),
-            Utc::now(),
-        )?;
-        Ok::<usize, vt_rss_core::domain::CoreError>(inserted)
+        guard
+            .update_feed_sync_metadata(
+                feed_id,
+                fetched.etag.as_deref(),
+                fetched.last_modified.as_deref(),
+                Utc::now(),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok::<usize, String>(inserted)
     })
     .await
     .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())
 }

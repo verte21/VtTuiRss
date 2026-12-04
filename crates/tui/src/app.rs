@@ -11,8 +11,8 @@ use vt_rss_core::history::NavigationHistory;
 use vt_rss_core::reader::document_from_fallback_html;
 use vt_rss_core::storage::FeedRepository;
 
-use crate::agents::DetectedAgent;
 use crate::browser::OpenTarget;
+use crate::ui::RenderedReaderView;
 use crate::worker::{WorkerCommand, WorkerEvent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,9 +57,6 @@ pub enum ModalState {
     ThemePicker {
         selected_idx: usize,
     },
-    AgentPicker {
-        selected_idx: usize,
-    },
     OpenModePicker {
         selected_idx: usize,
     },
@@ -76,6 +73,7 @@ pub struct AppState {
     pub selected_article_idx: usize,
     pub active_search: Option<String>,
     pub active_document: Option<ReaderDocument>,
+    pub rendered_reader: Option<RenderedReaderView>,
     pub opened_article: Option<Article>,
     pub reader_scroll: u16,
     pub reader_fullscreen: bool,
@@ -83,8 +81,6 @@ pub struct AppState {
     pub has_terminal_browser: bool,
     pub reader_theme: ReaderTheme,
     pub default_open_mode: DefaultOpenMode,
-    pub detected_agents: Vec<DetectedAgent>,
-    pub preferred_agent_id: Option<String>,
     pub latest_reader_request_id: u64,
     pub needs_terminal_clear: bool,
     pub modal: ModalState,
@@ -98,7 +94,6 @@ impl AppState {
         repo: FeedRepository,
         data_dir: PathBuf,
         has_terminal_browser: bool,
-        detected_agents: Vec<DetectedAgent>,
     ) -> CoreResult<Self> {
         let reader_theme = repo
             .get_setting("reader_theme")?
@@ -112,10 +107,6 @@ impl AppState {
             .map(DefaultOpenMode::from_id)
             .unwrap_or_default();
 
-        let preferred_agent_id = repo
-            .get_setting("preferred_agent")?
-            .filter(|id| detected_agents.iter().any(|a| a.id == id));
-
         let mut app = Self {
             repo,
             data_dir,
@@ -126,6 +117,7 @@ impl AppState {
             selected_article_idx: 0,
             active_search: None,
             active_document: None,
+            rendered_reader: None,
             opened_article: None,
             reader_scroll: 0,
             reader_fullscreen: false,
@@ -133,8 +125,6 @@ impl AppState {
             has_terminal_browser,
             reader_theme,
             default_open_mode,
-            detected_agents,
-            preferred_agent_id,
             latest_reader_request_id: 0,
             needs_terminal_clear: false,
             modal: ModalState::None,
@@ -218,6 +208,7 @@ impl AppState {
 
     pub fn preview_selected_article(&mut self) {
         self.reader_scroll = 0;
+        self.rendered_reader = None;
         let Some(article) = self.selected_article().cloned() else {
             self.active_document = None;
             return;
@@ -255,65 +246,6 @@ impl AppState {
             links: Vec::new(),
             fetched_at: Utc::now(),
         });
-    }
-
-    pub fn active_agent(&self) -> Option<&DetectedAgent> {
-        if let Some(pref) = &self.preferred_agent_id
-            && let Some(agent) = self.detected_agents.iter().find(|a| a.id == pref)
-        {
-            return Some(agent);
-        }
-        self.detected_agents.first()
-    }
-
-    pub fn set_preferred_agent(
-        &mut self,
-        agent: DetectedAgent,
-        cmd_tx: &UnboundedSender<WorkerCommand>,
-    ) {
-        self.preferred_agent_id = Some(agent.id.to_string());
-        let _ = self.repo.set_setting("preferred_agent", agent.id);
-        self.status_message = format!("Default agent set to {}", agent.name);
-        let _ = cmd_tx.send(WorkerCommand::SetActiveAgent(agent));
-
-        if self.has_terminal_browser
-            && let Some(doc) = self.active_document.clone()
-            && doc.clean_html.is_some()
-        {
-            let _ = cmd_tx.send(WorkerCommand::ApplyThemeToActiveDocument {
-                document: Box::new(doc),
-                theme: self.reader_theme,
-            });
-        }
-    }
-
-    pub fn attach_agent_to_opened_page(&mut self, cmd_tx: &UnboundedSender<WorkerCommand>) {
-        let Some(agent) = self.active_agent().cloned() else {
-            self.status_message =
-                "No CLI agents detected (install agy, opencode, claude, codex, or gemini)"
-                    .to_string();
-            return;
-        };
-
-        let target = if self.reader_fullscreen {
-            self.active_document
-                .as_ref()
-                .map(|doc| (doc.title.clone(), doc.url.clone()))
-        } else {
-            self.opened_article
-                .as_ref()
-                .map(|article| (article.title.clone(), article.url.clone()))
-        };
-
-        let Some((title, url)) = target else {
-            self.status_message =
-                "Open an article first (Enter/b/z), then press 'c' to attach AI".to_string();
-            return;
-        };
-
-        self.is_loading = true;
-        self.status_message = format!("Launching {} for '{title}'…", agent.name);
-        let _ = cmd_tx.send(WorkerCommand::AttachAgentToUrl { agent, title, url });
     }
 
     pub fn set_default_open_mode(&mut self, mode: DefaultOpenMode) {
@@ -402,6 +334,44 @@ impl AppState {
         });
     }
 
+    pub fn set_article_read_in_memory(&mut self, article_id: i64, feed_id: i64, is_read: bool) {
+        let mut changed = false;
+        if let Some(article) = self.articles.iter_mut().find(|a| a.id == article_id)
+            && article.is_read != is_read
+        {
+            article.is_read = is_read;
+            changed = true;
+        }
+        if !changed {
+            return;
+        }
+
+        let delta: isize = if is_read { -1 } else { 1 };
+        for item in &mut self.sidebar_items {
+            match item {
+                FeedSidebarItem::All { unread } | FeedSidebarItem::Unread { unread } => {
+                    *unread = (*unread as isize + delta).max(0) as usize;
+                }
+                FeedSidebarItem::Feed(feed) if feed.id == feed_id => {
+                    feed.unread_count = (feed.unread_count as isize + delta).max(0) as usize;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn toggle_article_starred_in_memory(&mut self, article_id: i64, is_starred: bool) {
+        if let Some(article) = self.articles.iter_mut().find(|a| a.id == article_id) {
+            article.is_starred = is_starred;
+        }
+        let delta: isize = if is_starred { 1 } else { -1 };
+        for item in &mut self.sidebar_items {
+            if let FeedSidebarItem::Starred { count } = item {
+                *count = (*count as isize + delta).max(0) as usize;
+            }
+        }
+    }
+
     pub fn open_selected_article(
         &mut self,
         cmd_tx: &UnboundedSender<WorkerCommand>,
@@ -416,7 +386,7 @@ impl AppState {
 
         if !article.is_read {
             let _ = self.repo.set_article_read(article.id, true);
-            let _ = self.reload_feeds_and_articles();
+            self.set_article_read_in_memory(article.id, article.feed_id, true);
         }
 
         self.reader_scroll = 0;
@@ -466,7 +436,7 @@ impl AppState {
 
         if !article.is_read {
             let _ = self.repo.set_article_read(article.id, true);
-            let _ = self.reload_feeds_and_articles();
+            self.set_article_read_in_memory(article.id, article.feed_id, true);
         }
 
         if self.has_terminal_browser {
@@ -604,6 +574,7 @@ impl AppState {
                 if !self.has_terminal_browser || self.reader_fullscreen {
                     self.status_message = format!("{} ({} links)", doc.title, doc.links.len());
                 }
+                self.rendered_reader = None;
                 self.active_document = Some(doc);
             }
             WorkerEvent::Error(message) => {

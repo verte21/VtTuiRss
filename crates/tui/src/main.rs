@@ -1,4 +1,3 @@
-mod agents;
 mod app;
 mod browser;
 mod keymap;
@@ -8,7 +7,6 @@ mod worker;
 
 use std::io;
 use std::path::PathBuf;
-use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use crossterm::event::{self, Event, KeyEventKind};
@@ -77,30 +75,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let has_terminal_browser = browser::TerminalBrowser::detect().is_some();
-    let detected_agents = agents::detect_installed_agents();
-    let (ask_tx, ask_rx) = mpsc::unbounded_channel();
     let (close_tx, close_rx) = mpsc::unbounded_channel();
     let reader_server = if has_terminal_browser {
-        LocalReaderServer::start(ask_tx, close_tx).await.ok()
+        LocalReaderServer::start(close_tx).await.ok()
     } else {
         None
     };
 
     let repo = FeedRepository::open(&db_path)?;
-    let mut app = AppState::new(repo, data_dir.clone(), has_terminal_browser, detected_agents)?;
-    let initial_agent = app.active_agent().cloned();
+    let mut app = AppState::new(repo, data_dir, has_terminal_browser)?;
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
-    spawn_worker(
-        db_path,
-        reader_server,
-        initial_agent,
-        cmd_rx,
-        ask_rx,
-        close_rx,
-        event_tx,
-    );
+    spawn_worker(db_path, reader_server, cmd_rx, close_rx, event_tx);
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -109,7 +96,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
-    let run_result = run_event_loop(&mut terminal, &mut app, &cmd_tx, &mut event_rx).await;
+    let (input_tx, mut input_rx) = mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        while let Ok(ev) = event::read() {
+            if input_tx.send(ev).is_err() {
+                break;
+            }
+        }
+    });
+
+    let run_result = run_event_loop(
+        &mut terminal,
+        &mut app,
+        &cmd_tx,
+        &mut input_rx,
+        &mut event_rx,
+    )
+    .await;
 
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
@@ -123,29 +126,61 @@ async fn run_event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut AppState,
     cmd_tx: &mpsc::UnboundedSender<worker::WorkerCommand>,
+    input_rx: &mut mpsc::UnboundedReceiver<Event>,
     event_rx: &mut mpsc::UnboundedReceiver<worker::WorkerEvent>,
 ) -> io::Result<()> {
+    let mut dirty = true;
+
     while !app.should_quit {
-        while let Ok(worker_event) = event_rx.try_recv() {
-            app.handle_worker_event(worker_event);
+        if dirty {
+            if app.needs_terminal_clear {
+                terminal.clear()?;
+                app.needs_terminal_clear = false;
+            }
+            terminal.draw(|frame| ui::render(frame, app))?;
+            dirty = false;
         }
 
-        if app.needs_terminal_clear {
-            terminal.clear()?;
-            app.needs_terminal_clear = false;
-        }
-
-        terminal.draw(|frame| ui::render(frame, app))?;
-
-        if event::poll(Duration::from_millis(40))? {
-            match event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => {
-                    handle_key_event(app, key, cmd_tx);
+        tokio::select! {
+            maybe_input = input_rx.recv() => {
+                let Some(ev) = maybe_input else {
+                    break;
+                };
+                match ev {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        handle_key_event(app, key, cmd_tx);
+                        dirty = true;
+                    }
+                    Event::Resize(_, _) => {
+                        app.needs_terminal_clear = true;
+                        dirty = true;
+                    }
+                    _ => {}
                 }
-                Event::Resize(_, _) => {
-                    app.needs_terminal_clear = true;
+                while let Ok(queued) = input_rx.try_recv() {
+                    match queued {
+                        Event::Key(key) if key.kind == KeyEventKind::Press => {
+                            handle_key_event(app, key, cmd_tx);
+                        }
+                        Event::Resize(_, _) => {
+                            app.needs_terminal_clear = true;
+                        }
+                        _ => {}
+                    }
+                    if app.should_quit {
+                        break;
+                    }
                 }
-                _ => {}
+            }
+            maybe_worker = event_rx.recv() => {
+                let Some(worker_event) = maybe_worker else {
+                    break;
+                };
+                app.handle_worker_event(worker_event);
+                while let Ok(queued) = event_rx.try_recv() {
+                    app.handle_worker_event(queued);
+                }
+                dirty = true;
             }
         }
     }

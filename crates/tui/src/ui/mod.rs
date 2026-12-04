@@ -4,6 +4,8 @@ mod modals;
 mod palette;
 mod reader_pane;
 
+pub use reader_pane::RenderedReaderView;
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -13,7 +15,7 @@ use ratatui::widgets::{Block, Paragraph};
 use crate::app::{AppState, ModalState, Pane};
 use crate::ui::palette::UiPalette;
 
-pub fn render(frame: &mut Frame, app: &AppState) {
+pub fn render(frame: &mut Frame, app: &mut AppState) {
     let area = frame.area();
     let palette = UiPalette::from_theme(app.reader_theme);
 
@@ -84,14 +86,7 @@ fn render_top_bar(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rect) 
         Style::default().fg(p.accent).bg(p.surface_alt),
     ));
     right_spans.push(Span::raw(" "));
-    if let Some(agent) = app.active_agent() {
-        right_spans.push(Span::styled(
-            format!(" ✦ {} ", agent.id),
-            Style::default().fg(p.secondary).bg(p.surface_alt),
-        ));
-        right_spans.push(Span::raw(" "));
-    }
-    if area.width >= 72 {
+    if area.width >= 60 {
         right_spans.push(Span::styled(
             format!(" ◐ {} ", app.reader_theme.label()),
             Style::default().fg(p.text_muted).bg(p.surface_alt),
@@ -122,7 +117,7 @@ fn render_top_bar(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rect) 
     );
 }
 
-fn render_body(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rect) {
+fn render_body(frame: &mut Frame, app: &mut AppState, p: &UiPalette, area: Rect) {
     if app.reader_fullscreen {
         reader_pane::render(frame, app, p, area, true);
         return;
@@ -200,7 +195,6 @@ fn render_keycap_bar(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rec
             ("j/k", "scroll"),
             ("f", "link"),
             ("H/L", "history"),
-            ("c", "AI"),
             ("b", "live"),
             ("T", "theme"),
             ("Esc", "back"),
@@ -211,9 +205,9 @@ fn render_keycap_bar(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rec
             ("t", "tab"),
             ("p", "popup"),
             ("M", "mode"),
-            ("c", "ask AI"),
             ("T", "theme"),
             ("a", "add"),
+            ("r", "refresh"),
             ("/", "search"),
             ("?", "help"),
             ("q", "quit"),
@@ -222,9 +216,9 @@ fn render_keycap_bar(frame: &mut Frame, app: &AppState, p: &UiPalette, area: Rec
         vec![
             ("Enter", "open"),
             ("p", "popup"),
-            ("c", "AI"),
             ("M", "mode"),
             ("T", "theme"),
+            ("a", "add"),
             ("?", "help"),
         ]
     };

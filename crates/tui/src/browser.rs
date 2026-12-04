@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
 
 use tokio::process::Command;
+use tokio::sync::Mutex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenTarget {
@@ -25,22 +27,22 @@ impl OpenTarget {
 #[derive(Debug, Clone)]
 pub struct TerminalBrowser {
     binary: PathBuf,
+    active_key: Arc<Mutex<Option<String>>>,
 }
 
 impl TerminalBrowser {
     pub fn detect() -> Option<Self> {
-        if let Some(found) = find_in_path("terminal-browser") {
-            return Some(Self { binary: found });
-        }
+        let binary = find_in_path("terminal-browser").or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|home| PathBuf::from(home).join(".local/bin/terminal-browser"))
+                .filter(|p| p.is_file())
+        })?;
 
-        if let Ok(home) = std::env::var("HOME") {
-            let local_bin = PathBuf::from(home).join(".local/bin/terminal-browser");
-            if local_bin.is_file() {
-                return Some(Self { binary: local_bin });
-            }
-        }
-
-        None
+        Some(Self {
+            binary,
+            active_key: Arc::new(Mutex::new(None)),
+        })
     }
 
     pub async fn open_url(
@@ -112,57 +114,61 @@ impl TerminalBrowser {
     }
 
     pub async fn reload_current_tab_if_open(&self, url: &str) -> Result<bool, String> {
-        let Some(browser_key) = self.current_tab_browser_key().await else {
+        if let Some(known_key) = self.active_key.lock().await.clone()
+            && self.navigate_existing_tab(&known_key, url).await.is_ok()
+        {
+            return Ok(true);
+        }
+
+        let Some(browser_key) = self.discover_current_tab_browser_key().await else {
             return Ok(false);
         };
+        *self.active_key.lock().await = Some(browser_key.clone());
         self.navigate_existing_tab(&browser_key, url).await?;
         Ok(true)
     }
 
-    pub async fn current_tab_browser_block_id(&self) -> Option<String> {
-        let output = Command::new(&self.binary)
-            .args(["ls", "--json"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-            .await
-            .ok()?;
-
-        if !output.status.success() {
-            return None;
+    async fn open_in_split_reuse(&self, url: &str) -> Result<(), String> {
+        if let Some(known_key) = self.active_key.lock().await.clone() {
+            if self.navigate_existing_tab(&known_key, url).await.is_ok() {
+                return Ok(());
+            }
+            *self.active_key.lock().await = None;
         }
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let json_start = stdout.find('{')?;
-        let parsed = serde_json::from_str::<serde_json::Value>(&stdout[json_start..]).ok()?;
-        let browsers = parsed.get("browsers")?.as_array()?;
-
-        browsers
-            .iter()
-            .find(|b| {
-                b.get("inCurrentTab")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-            })
-            .and_then(|b| b.pointer("/pane/pane"))
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string)
-    }
-
-    async fn open_in_split_reuse(&self, url: &str) -> Result<(), String> {
-        if let Some(browser_key) = self.current_tab_browser_key().await
+        if let Some(browser_key) = self.discover_current_tab_browser_key().await
             && self.navigate_existing_tab(&browser_key, url).await.is_ok()
         {
+            *self.active_key.lock().await = Some(browser_key);
             return Ok(());
         }
 
         self.run_silent(&["open", url, "--split", "right", "--size", "0.65"])
-            .await
+            .await?;
+
+        let this = self.clone();
+        tokio::spawn(async move {
+            if let Some(key) = this.discover_current_tab_browser_key().await {
+                *this.active_key.lock().await = Some(key);
+            }
+        });
+        Ok(())
     }
 
     async fn open_in_new_browser_tab(&self, url: &str) -> Result<(), String> {
-        if let Some(browser_key) = self.current_tab_browser_key().await {
+        if let Some(known_key) = self.active_key.lock().await.clone() {
+            if self
+                .run_silent(&["new-tab", "--browser", &known_key, url])
+                .await
+                .is_ok()
+            {
+                return Ok(());
+            }
+            *self.active_key.lock().await = None;
+        }
+
+        if let Some(browser_key) = self.discover_current_tab_browser_key().await {
+            *self.active_key.lock().await = Some(browser_key.clone());
             return self
                 .run_silent(&["new-tab", "--browser", &browser_key, url])
                 .await;
@@ -230,7 +236,11 @@ impl TerminalBrowser {
         if output.status.success() {
             let layer_id = serde_json::from_slice::<serde_json::Value>(&output.stdout)
                 .ok()
-                .and_then(|v| v.get("layer_id").and_then(|id| id.as_str()).map(ToString::to_string));
+                .and_then(|v| {
+                    v.get("layer_id")
+                        .and_then(|id| id.as_str())
+                        .map(ToString::to_string)
+                });
             Ok(layer_id)
         } else {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -257,6 +267,8 @@ impl TerminalBrowser {
                 "new",
                 "-s",
                 &session_id,
+                "--shell",
+                "none",
                 &label,
                 "--",
                 &self.binary.to_string_lossy(),
@@ -310,13 +322,22 @@ impl TerminalBrowser {
         let script = format!("window.location.href = {escaped_url}");
         self.run_silent(&["action", "--browser", browser_key, "--", "eval", &script])
             .await?;
-        let _ = self
-            .run_silent(&["action", "--browser", browser_key, "done"])
-            .await;
+
+        let bin = self.binary.clone();
+        let key = browser_key.to_string();
+        tokio::spawn(async move {
+            let _ = Command::new(bin)
+                .args(["action", "--browser", &key, "done"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        });
         Ok(())
     }
 
-    async fn current_tab_browser_key(&self) -> Option<String> {
+    async fn discover_current_tab_browser_key(&self) -> Option<String> {
         let output = Command::new(&self.binary)
             .args(["ls", "--json"])
             .stdin(Stdio::null())
@@ -340,9 +361,8 @@ impl TerminalBrowser {
             .find(|b| {
                 b.get("inCurrentTab")
                     .and_then(|v| v.as_bool())
-                    .unwrap_or(true)
+                    .unwrap_or(false)
             })
-            .or_else(|| browsers.first())
             .and_then(|b| b.get("key"))
             .and_then(|v| v.as_str())
             .map(ToString::to_string)

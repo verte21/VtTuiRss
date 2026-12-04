@@ -33,6 +33,9 @@ impl FeedRepository {
         self.conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA busy_timeout = 5000;
+            PRAGMA temp_store = MEMORY;
             PRAGMA foreign_keys = ON;
 
             CREATE TABLE IF NOT EXISTS feeds (
@@ -63,6 +66,12 @@ impl FeedRepository {
 
             CREATE INDEX IF NOT EXISTS idx_articles_feed_pub
                 ON articles(feed_id, published_at DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_articles_unread_feed
+                ON articles(feed_id) WHERE is_read = 0;
+
+            CREATE INDEX IF NOT EXISTS idx_articles_starred
+                ON articles(published_at DESC) WHERE is_starred = 1;
 
             CREATE TABLE IF NOT EXISTS reader_cache (
                 url TEXT PRIMARY KEY,
@@ -161,8 +170,10 @@ impl FeedRepository {
                 f.etag,
                 f.last_modified,
                 f.last_fetched_at,
-                (SELECT COUNT(*) FROM articles a WHERE a.feed_id = f.id AND a.is_read = 0) AS unread_count
+                COUNT(a.id) AS unread_count
             FROM feeds f
+            LEFT JOIN articles a ON a.feed_id = f.id AND a.is_read = 0
+            GROUP BY f.id
             ORDER BY f.folder ASC, f.title ASC
             ",
         )?;
